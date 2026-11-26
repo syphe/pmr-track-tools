@@ -1,0 +1,478 @@
+"""Validate a Blender terrain selection and add it to a PMR track mod."""
+
+import argparse
+from contextlib import redirect_stdout
+import hashlib
+import io
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import xml.etree.ElementTree as ET
+
+
+PROGRAM_FILES = Path(os.environ.get("ProgramFiles", "C:/Program Files"))
+DEFAULT_GAME = Path(os.environ.get("ProgramFiles(x86)", "C:/Program Files (x86)")) / (
+    "Steam/steamapps/common/Project Motor Racing"
+)
+MANAGED_LAYOUT = "Scene/TransformGroup[@name='track_root']/TransformGroup[@name='layouts']/TransformGroup[@name='default']"
+XSI = "http://www.w3.org/2001/XMLSchema-instance"
+
+
+def xml_root(path):
+    return ET.parse(path, parser=ET.XMLParser(target=ET.TreeBuilder(insert_comments=True))).getroot()
+
+
+def write_xml(root, path):
+    ET.register_namespace("xsi", XSI)
+    ET.ElementTree(root).write(path, encoding="utf-8", xml_declaration=True)
+
+
+def master_scene(mod):
+    manifest = xml_root(mod / "modDesc.xml")
+    definitions = manifest.findall("tracks/tdef")
+    if manifest.get("titleId") != "pmr1" or len(definitions) != 1:
+        raise ValueError("Use a PMR1 mod with one track definition.")
+    tdef = (mod / definitions[0].attrib["path"].replace("\\", "/")).resolve()
+    if not tdef.is_relative_to(mod):
+        raise ValueError("The track definition points outside the mod folder.")
+    track_file = xml_root(tdef).find("parameters/parameter[@name='TrackFile']")
+    if track_file is None:
+        raise ValueError(f"The track definition has no TrackFile entry: {tdef}")
+    master = (tdef.parent / track_file.attrib["value"].replace("\\", "/")).resolve()
+    if not master.is_relative_to(mod) or master.suffix.lower() != ".i3d" or not master.is_file():
+        raise ValueError(f"TrackFile must point to an I3D inside the mod: {master}")
+    return master
+
+
+def terrain_group(root):
+    path = f"{MANAGED_LAYOUT}/TransformGroup[@name='terrain']"
+    group = root.find(path)
+    if root.tag != "i3D" or group is None:
+        raise ValueError("Master I3D needs a track_root/layouts/default/terrain group.")
+    return group
+
+
+def add_reference(root, relative_asset, asset):
+    from pmr_i3d import next_node_id
+
+    group = terrain_group(root)
+    files = root.find("Files")
+    if files is None:
+        files = ET.Element("Files")
+        root.insert(1 if root.find("Asset") is not None else 0, files)
+    for entry in files.findall("File"):
+        filename = entry.attrib["filename"].replace("\\", "/")
+        if filename.casefold() == relative_asset.casefold():
+            file_id = entry.attrib["fileId"]
+            break
+    else:
+        file_id = str(1 + max((int(node.attrib["fileId"]) for node in files.findall("File")), default=0))
+        ET.SubElement(files, "File", fileId=file_id, filename=relative_asset)
+
+    references = [node for node in group.findall("ReferenceNode") if node.get("referenceId") == file_id]
+    if len(references) > 1:
+        raise ValueError(f"Master I3D has duplicate terrain references to {relative_asset}.")
+    if references:
+        return
+    if any(node.get("name") == asset for node in group):
+        raise ValueError(f"The terrain group already contains a different node named {asset!r}.")
+    ET.SubElement(group, "ReferenceNode", name=asset, referenceId=file_id,
+                  nodeId=next_node_id(root.find("Scene")))
+
+
+def publish(master, target, bundle, replace):
+    from pmr_i3d import ensure_directional_light
+
+    lock = master.with_name(f".{master.name}.terrain-export.lock")
+    try:
+        lock.touch(exist_ok=False)
+    except FileExistsError as error:
+        raise ValueError(f"Another terrain export is using the master scene: {lock}") from error
+    try:
+        original = master.read_bytes()
+        root = xml_root(master)
+        relative_asset = (target / f"{target.name}.i3d").relative_to(master.parent).as_posix()
+        add_reference(root, relative_asset, target.name)
+        ensure_directional_light(root.find("Scene"), root.find(MANAGED_LAYOUT))
+        updated_master = bundle.parent / "master.i3d"
+        write_xml(root, updated_master)
+        # Keep the previous bundle outside the staging directory so it also
+        # survives a failed rollback (for example if the editor holds a file open).
+        backup = bundle.parent.with_name(bundle.parent.name + "-previous")
+        if target.exists() or target.is_symlink():
+            if not replace or target.is_symlink() or not (target / f"{target.name}.i3d").is_file():
+                raise FileExistsError(f"Terrain output already exists: {target}")
+            target.rename(backup)
+        try:
+            bundle.rename(target)
+            try:
+                if master.read_bytes() != original:
+                    raise ValueError("The master I3D changed during export. Close or save it in GIANTS Editor and retry.")
+                updated_master.replace(master)
+            except BaseException:
+                target.rename(bundle)
+                raise
+        except BaseException:
+            if backup.exists():
+                try:
+                    backup.rename(target)
+                except OSError as error:
+                    raise OSError(f"Could not restore the previous terrain. It is saved at {backup}.") from error
+            raise
+        if backup.exists():
+            try:
+                shutil.rmtree(backup)
+            except OSError:
+                print(f"Previous terrain backup retained at {backup}")
+    finally:
+        lock.unlink()
+
+
+def image_source(bpy, image):
+    path = image.filepath
+    if path.startswith(("$data/", "$data\\")):
+        return path.replace("\\", "/")
+    return Path(bpy.path.abspath(path, library=image.library)).resolve() if path else None
+
+
+def material_images(material):
+    trees = [material.node_tree] if material.use_nodes and material.node_tree else []
+    seen = set()
+    while trees:
+        tree = trees.pop()
+        if tree in seen:
+            continue
+        seen.add(tree)
+        for node in tree.nodes:
+            if node.type == "TEX_IMAGE" and node.image:
+                yield node.image
+            elif node.type == "GROUP" and node.node_tree:
+                trees.append(node.node_tree)
+
+
+def preflight(bpy, collection, names):
+    scene = bpy.context.scene
+    view_layer = bpy.context.view_layer
+    meshes = sorted(obj.name for obj in scene.objects if obj.type == "MESH")
+    available = "Mesh objects in this scene: " + (", ".join(repr(name) for name in meshes) or "none")
+    if names:
+        missing = [name for name in names if scene.objects.get(name) is None]
+        if missing:
+            raise ValueError(f"Object names must match exactly. Missing: {', '.join(map(repr, missing))}. {available}")
+        objects = [scene.objects[name] for name in dict.fromkeys(names)]
+    else:
+        source = next((item for item in scene.collection.children_recursive if item.name == collection), None)
+        if source is None:
+            raise ValueError(f"No collection named {collection!r} in the active scene. Use --collection or --object. {available}")
+        objects = [obj for obj in source.all_objects if obj.type != "EMPTY"]
+    if not objects:
+        raise ValueError(f"Collection {collection!r} contains no terrain meshes. {available}")
+
+    selected = set(objects)
+    errors = []
+    images = set()
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    for obj in objects:
+        if obj.type != "MESH":
+            errors.append(f"{obj.name!r} is a {obj.type}. Keep terrain meshes in this selection and move TrackTools objects out of it.")
+            continue
+        if view_layer.objects.get(obj.name) is None or not obj.visible_get() or obj.hide_select:
+            errors.append(f"{obj.name!r} must be visible and selectable in the active view layer.")
+            continue
+        parent = obj.parent
+        while parent is not None:
+            if parent.type != "EMPTY" and parent not in selected:
+                errors.append(f"{obj.name!r} has an unselected {parent.type} parent {parent.name!r}. The exporter includes parents.")
+                break
+            parent = parent.parent
+
+        evaluated = obj.evaluated_get(depsgraph)
+        mesh = evaluated.to_mesh()
+        try:
+            if not mesh.polygons:
+                errors.append(f"{obj.name!r} has no faces after modifiers.")
+                continue
+            if not mesh.uv_layers:
+                errors.append(f"{obj.name!r} has no UV map after modifiers.")
+            slots = evaluated.material_slots
+            used_slots = {poly.material_index for poly in mesh.polygons}
+            textures = set()
+            for index in sorted(used_slots):
+                if index >= len(slots) or slots[index].material is None:
+                    errors.append(f"{obj.name!r} has faces without a material in slot {index + 1}.")
+                    continue
+                material = slots[index].material
+                material_textures = set(material_images(material))
+                custom_textures = [material[key] for key in material.keys()
+                                   if key.startswith("customTexture_") and isinstance(material[key], str) and material[key]]
+                for filepath in custom_textures:
+                    if not filepath.startswith(("$data/", "$data\\")) and not Path(
+                        bpy.path.abspath(filepath, library=material.library)
+                    ).is_file():
+                        errors.append(f"{material.name!r} references a missing custom texture: {filepath}")
+                textures.update(material_textures)
+                textures.update(custom_textures)
+                images.update(material_textures)
+                shader = material.get("customShader", "")
+                if isinstance(shader, str) and shader.replace("\\", "/").endswith("/str4_terrainShader.xml"):
+                    if [layer.name for layer in mesh.uv_layers][:3] != ["UVMap00", "UVMap01", "UVMap02"]:
+                        errors.append(f"{obj.name!r} uses str4_terrainShader and needs UVMap00, UVMap01 and UVMap02 in that order.")
+                    color = mesh.color_attributes.get("vertexcolor")
+                    if color is None or color.domain != "CORNER" or color.data_type != "BYTE_COLOR":
+                        errors.append(f"{obj.name!r} uses str4_terrainShader and needs a Face Corner, Byte Color attribute named vertexcolor.")
+            if not textures:
+                errors.append(f"{obj.name!r} has no image textures on its assigned materials.")
+            print(f"Terrain mesh {obj.name!r} ({len(mesh.polygons):,} faces, {len(used_slots)} material slots)", flush=True)
+            if max(obj.dimensions) > 200:
+                print(f"Warning: {obj.name!r} spans more than 200 Blender units. Review terrain chunking before release.", flush=True)
+        finally:
+            evaluated.to_mesh_clear()
+
+    for image in sorted(images, key=lambda item: item.name):
+        source = image_source(bpy, image)
+        if image.source not in {"FILE", "GENERATED"} or len(image.packed_files) > 1:
+            errors.append(f"{image.name!r} needs a single file texture. Bake tiled, sequence or movie textures before exporting.")
+        elif not image.packed_file and not isinstance(source, str) and (source is None or not source.is_file()):
+            errors.append(f"Missing image {image.name!r}: {source or '(no path)'}")
+    if errors:
+        raise ValueError("Terrain preflight failed:\n  " + "\n  ".join(dict.fromkeys(errors)))
+    print(f"Terrain preflight passed for {len(objects)} mesh object(s).", flush=True)
+    return objects, images
+
+
+def prepare_images(bpy, images, folder):
+    for index, image in enumerate(sorted(images, key=lambda item: item.name)):
+        source = image_source(bpy, image)
+        if image.packed_file:
+            suffix = Path(image.filepath).suffix or {"JPEG": ".jpg", "TARGA": ".tga"}.get(
+                image.file_format, "." + image.file_format.lower()
+            )
+            folder.mkdir(exist_ok=True)
+            name = re.sub(r"[^a-zA-Z0-9_-]+", "_", Path(image.name).stem)
+            source = folder / f"{index}_{name}{suffix}"
+            source.write_bytes(image.packed_file.data)
+            replacement = bpy.data.images.load(str(source), check_existing=False)
+            replacement.colorspace_settings.name = image.colorspace_settings.name
+            image.user_remap(replacement)
+        elif image.library:
+            image.filepath_raw = str(source)
+
+
+def export_blender(bpy, args, objects, images):
+    import addon_utils
+
+    addon_dir = args.exporter or Path(bpy.utils.user_resource("SCRIPTS")) / "addons/io_export_i3d"
+    if not (addon_dir / "__init__.py").is_file():
+        raise ValueError(f"PMR GIANTS exporter add-on was unavailable at {addon_dir}. Supply its folder with --exporter.")
+    sys.path.insert(0, str(addon_dir.parent))
+    with redirect_stdout(io.StringIO()) as startup_log:
+        addon = addon_utils.enable(addon_dir.name, default_set=False)
+    if addon is None or not hasattr(addon, "i3d_export"):
+        print(startup_log.getvalue(), end="", flush=True)
+        raise ValueError(f"Could not enable the PMR GIANTS exporter: {addon_dir}")
+    print(f"Using Blender {bpy.app.version_string} and PMR GIANTS exporter at {addon_dir}", flush=True)
+
+    view_layer = bpy.context.view_layer
+    for obj in view_layer.objects:
+        obj.select_set(False)
+    for obj in objects:
+        obj.select_set(True)
+    view_layer.objects.active = objects[0]
+    if set(bpy.context.selected_objects) != set(objects):
+        raise ValueError("Blender could not select exactly the validated terrain mesh objects.")
+    prepare_images(bpy, images, args.output.parent.parent / "packed")
+
+    settings = bpy.context.scene.I3D_UIexportSettings
+    for key, value in {
+        "I3D_exportUseSoftwareFileName": False,
+        "I3D_exportFileLocation": str(args.output),
+        "I3D_binaryFiles": False,
+        "I3D_UIexportCopyFiles": False,
+        "I3D_exportRelativePaths": False,
+        "I3D_exportGameRelativePath": False,
+        "I3D_exportShapes": True,
+        "I3D_exportNormals": True,
+        "I3D_exportTangents": True,
+        "I3D_exportTangentsBinaryRecalc": False,
+        "I3D_exportTexCoords": True,
+        "I3D_export32bitposition": True,
+        "I3D_exportNurbsCurves": False,
+        "I3D_exportCameras": False,
+        "I3D_exportLights": False,
+        "I3D_exportAnimation": False,
+        "I3D_exportMergeGroups": False,
+        "I3D_UImaxMeshSizeX": 0.0,
+        "I3D_UImaxMeshSizeY": 0.0,
+        "I3D_UImaxMeshSizeZ": 0.0,
+    }.items():
+        setattr(settings, key, value)
+    if args.game:
+        settings.I3D_gameLocationDisplay = str(args.game)
+
+    exporter = addon.i3d_export
+    # Both PMR builds read selection and visibility from the UI. Supply their
+    # equivalents from the validated selection and view layer in background mode.
+    exporter.dcc.selectionUtil.getSelectedNodes = lambda: [obj.name for obj in objects]
+    exporter.dcc.isNodeVisible = lambda name: bpy.data.objects[name].visible_get(view_layer=view_layer)
+    result = exporter.I3DIOexport().export(exportSelection=True)
+    for level, message in exporter.logUtil.ActionLog.message:
+        if level & {"WARNING", "ERROR"} or result != 0:
+            print(message, flush=True)
+    if result != 0 or not args.output.is_file():
+        raise ValueError("The PMR GIANTS exporter failed. See Blender's export log above.")
+    package_assets(args.output, args.game, objects)
+    converter = addon_dir / "util/i3dConverter.exe"
+    command = [str(converter), "-in", str(args.output), "-out", str(args.output)]
+    if args.game:
+        command.extend(["-gamePath", args.game.as_posix() + "/"])
+    conversion = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                encoding="utf-8", errors="replace")
+    print("\n".join(dict.fromkeys(conversion.stdout.splitlines())), flush=True)
+    shape_file = args.output.with_suffix(".i3d.shapes")
+    if (conversion.returncode or re.search(r"^\s*error\b", conversion.stdout, re.I | re.M)
+            or not shape_file.is_file() or not shape_file.stat().st_size):
+        raise ValueError("GIANTS i3dConverter failed to create terrain shapes. See the converter output above.")
+    converted = xml_root(args.output)
+    shapes = converted.find("Shapes")
+    if shapes is None or shapes.get("externalShapesFile") != shape_file.name:
+        raise ValueError("The converted terrain I3D does not reference its generated shapes file.")
+
+
+def package_assets(output, game, objects):
+    root = xml_root(output)
+    shape_names = {shape.get("name") for shape in root.findall("Scene//Shape")}
+    missing = sorted({obj.name for obj in objects} - shape_names)
+    if missing:
+        raise ValueError(f"The selected terrain meshes are missing from the export: {', '.join(missing)}")
+    if not any(node.tag in {"Texture", "Custommap"} for node in root.iter()):
+        raise ValueError("The exporter wrote no image maps. Check that the terrain textures are connected to the material inputs.")
+
+    data_dir = (game / "data").resolve() if game else None
+    copied = {}
+    texture_count = 0
+    for entry in root.findall("Files/File"):
+        filename = entry.attrib["filename"].replace("\\", "/")
+        if filename.startswith("$data/"):
+            entry.set("filename", filename)
+            continue
+        source = (output.parent / filename).resolve()
+        if data_dir and source.is_relative_to(data_dir):
+            entry.set("filename", "$data/" + source.relative_to(data_dir).as_posix())
+        else:
+            if not source.is_file():
+                raise ValueError(f"The exported I3D references a missing file: {source}")
+            if source not in copied:
+                folder = "shaders" if source.suffix.lower() == ".xml" else "textures"
+                name = re.sub(r"[^a-zA-Z0-9_.-]+", "_", source.name)
+                relative = Path(folder) / name
+                destination = output.parent / relative
+                if destination.exists():
+                    digest = hashlib.sha256(str(source).encode()).hexdigest()[:10]
+                    relative = relative.with_name(f"{relative.stem}_{digest}{relative.suffix}")
+                    destination = output.parent / relative
+                destination.parent.mkdir(exist_ok=True)
+                shutil.copyfile(source, destination)
+                copied[source] = relative.as_posix()
+                texture_count += folder == "textures"
+            entry.set("filename", copied[source])
+        entry.set("relativePath", "true")
+    write_xml(root, output)
+    print(f"Bundled {texture_count} local texture file(s).", flush=True)
+
+
+def worker(argv):
+    import bpy
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--collection", required=True)
+    parser.add_argument("--object", action="append", default=[])
+    parser.add_argument("--output", type=Path)
+    parser.add_argument("--exporter", type=Path)
+    parser.add_argument("--game", type=Path)
+    args = parser.parse_args(argv)
+    objects, images = preflight(bpy, args.collection, args.object)
+    if args.output:
+        export_blender(bpy, args, objects, images)
+
+
+def run_blender(args, output=None):
+    blender = args.blender or PROGRAM_FILES / f"Blender Foundation/Blender {args.blender_version}/blender.exe"
+    command = [str(blender), "--background", "--factory-startup", "--disable-autoexec", str(args.blend),
+               "--python-exit-code", "1", "--python", str(Path(__file__).resolve()), "--", "--worker",
+               "--collection", args.collection or "terrain"]
+    for name in args.object or []:
+        command.extend(["--object", name])
+    for option, value in (("--output", output), ("--exporter", args.exporter), ("--game", args.game)):
+        if value is not None:
+            command.extend([option, str(value)])
+    result = subprocess.run(command)
+    if result.returncode:
+        raise ValueError(f"Blender exited with code {result.returncode}. See the terrain diagnostics above.")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--blend", required=True, type=Path, help="Saved Blender file")
+    parser.add_argument("--mod", type=Path, help="PMR mod folder containing modDesc.xml")
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--collection", help="Exact Blender collection name (default: terrain)")
+    selection.add_argument("--object", action="append", help="Exact Blender mesh object name. Repeat for multiple meshes.")
+    blender = parser.add_mutually_exclusive_group()
+    blender.add_argument("--blender-version", choices=("4.5", "4.0"), default="4.5", help="Installed Blender version (default: 4.5)")
+    blender.add_argument("--blender", type=Path, help="Path to a specific Blender executable")
+    parser.add_argument("--exporter", type=Path, help="PMR GIANTS exporter folder. Defaults to Blender's io_export_i3d add-on.")
+    parser.add_argument("--game", type=Path, help="PMR install folder. Defaults to the standard Steam location if present.")
+    parser.add_argument("--asset", default="terrain_mesh", help="Terrain asset name in the mod (default: terrain_mesh)")
+    parser.add_argument("--validate-only", action="store_true", help="Check the Blender selection without writing any files")
+    parser.add_argument("--replace", action="store_true", help="Replace a previous export with this asset name")
+    args = parser.parse_args()
+    if not args.validate_only and args.mod is None:
+        parser.error("--mod is required for an export.")
+    if not re.fullmatch(r"[a-z0-9][a-z0-9_]*", args.asset) or re.fullmatch(r"con|prn|aux|nul|com[1-9]|lpt[1-9]", args.asset):
+        parser.error("--asset must be a valid Windows folder name using lowercase letters, digits and underscores.")
+    args.blend = args.blend.resolve()
+    if args.blend.suffix.lower() != ".blend" or not args.blend.is_file():
+        parser.error(f"Pass a saved .blend file: {args.blend}")
+    if args.game is None and (DEFAULT_GAME / "data").is_dir():
+        args.game = DEFAULT_GAME
+    try:
+        for option in ("game", "exporter", "blender"):
+            path = getattr(args, option)
+            if path is not None:
+                setattr(args, option, path.resolve(strict=True))
+        if args.validate_only:
+            run_blender(args)
+            return
+        master = master_scene(args.mod.resolve())
+        terrain_group(xml_root(master))
+        terrain = master.parent / "terrain"
+        if terrain.resolve() != terrain:
+            raise ValueError(f"Terrain directory must be inside the mod: {terrain}")
+        target = terrain / args.asset
+        if (target.exists() or target.is_symlink()) and not args.replace:
+            raise FileExistsError(f"Terrain output already exists: {target}. Use --replace to re-export it.")
+        with tempfile.TemporaryDirectory(prefix=".terrain-export-", dir=master.parent) as directory:
+            bundle = Path(directory) / args.asset
+            bundle.mkdir()
+            run_blender(args, bundle / f"{args.asset}.i3d")
+            terrain.mkdir(exist_ok=True)
+            publish(master, target, bundle, args.replace)
+    except (OSError, ValueError, KeyError, ET.ParseError) as error:
+        parser.exit(1, f"Terrain export failed. {error}\n")
+    print(f"Exported terrain asset: {target / (args.asset + '.i3d')}")
+    print(f"Open the lit track scene in GIANTS Editor: {master}")
+
+
+if __name__ == "__main__":
+    if "--" in sys.argv and sys.argv[sys.argv.index("--") + 1:][:1] == ["--worker"]:
+        try:
+            worker(sys.argv[sys.argv.index("--") + 2:])
+        except (OSError, ValueError, KeyError, ET.ParseError) as error:
+            print(error, file=sys.stderr, flush=True)
+            sys.exit(1)
+    else:
+        main()
