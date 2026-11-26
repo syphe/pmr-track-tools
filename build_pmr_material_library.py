@@ -9,23 +9,14 @@ import bpy
 
 
 TRACKS = Path(__file__).resolve().parent
+sys.path.insert(0, str(TRACKS))
+from pmr_track_materials import SHADER, SHADER_MAPPINGS, SURFACES, TEXTURE_SLOTS
+
 DEFAULT_TEXTURES = TRACKS / "PMR1_Test_track" / "PMR1_Test_track" / "terrain" / "textures"
 DEFAULT_LIBRARY = TRACKS / "PMR Track Materials"
-SHADER = "$data/shaders/str4_terrainShader.xml"
-SHADER_MAPPINGS = "$data/shaders/blenderparammappings/str4_terrainShaderMappings.xml"
 CATALOG_NAMESPACE = UUID("c61dc814-2edc-4f8f-bfeb-dae4c601ab30")
 MATERIALS = "Surface Materials"
 CURVES = "Drag onto Track Tools"
-
-# Albedo, ORH, normal and the world-space tile size in metres. Kerbs use the
-# generated Track Tools UVs so the pattern runs along the kerb as it bends.
-SURFACES = {
-    "Asphalt": ("tt_main_road_det_a", "tt_main_road_det_orh", "tt_main_road_det_n", 3),
-    "Pit Concrete": ("tt_conc_det_a", "tt_conc_det_orh", "tt_conc_det_n", 5),
-    "Gravel": ("tt_gravel_sand_detail_a", "tt_gravel_sand_detail_orh", "tt_gravel_sand_detail_n", 4),
-    "Grass": ("tt_tiling_grass_01_a", "tt_tiling_grass_01_orh", "tt_tiling_grass_01_n", 5),
-    "Kerb": ("tt_kerb_flat_1_a", "tt_marino_kerb_flat_1_orh", "tt_kerb_flat_1_n", None),
-}
 
 
 def add_node(tree, node_type, label, x, y):
@@ -75,17 +66,17 @@ def build_material(surface, paths, metres):
     material["customParameter_layer1_base_use_metalness"] = "0"
     material["customParameter_layer1_base_normal_intensity"] = "1"
     textures = []
-    for index, (label, pmr_input, path) in enumerate(zip(
+    for index, (label, slot, path) in enumerate(zip(
         ("Albedo", "Occlusion / Roughness / Height", "Normal"),
-        ("albedo", "orh", "normal"), paths,
+        TEXTURE_SLOTS, paths,
     )):
         image = bpy.data.images.load(str(path), check_existing=True)
-        image.colorspace_settings.name = "sRGB" if pmr_input == "albedo" else "Non-Color"
+        image.colorspace_settings.name = "sRGB" if index == 0 else "Non-Color"
         node = add_node(tree, "ShaderNodeTexImage", label, -550, 340 - index * 340)
-        node.name = f"layer1_{pmr_input}_input"
+        node.name = slot
         node.image = image
         tree.links.new(coordinates, node.inputs["Vector"])
-        material[f"customTexture_layer1_{pmr_input}_input"] = path.as_posix()
+        material[f"customTexture_{slot}"] = path.as_posix()
         textures.append(node)
 
     albedo, orh, normal = textures

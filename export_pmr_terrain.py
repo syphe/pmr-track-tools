@@ -1,4 +1,4 @@
-"""Validate a Blender terrain selection and add it to a PMR track mod."""
+"""Validate and export Blender terrain meshes or track surfaces to a PMR mod."""
 
 import argparse
 from contextlib import redirect_stdout
@@ -154,9 +154,43 @@ def material_images(material):
                 trees.append(node.node_tree)
 
 
-def preflight(bpy, collection, names):
+def bake_track_meshes(bpy, objects, asset):
+    view_layer = bpy.context.view_layer
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    baked = []
+    for source in objects:
+        if source.type not in {"CURVE", "MESH"}:
+            raise ValueError(f"{source.name!r} is a {source.type}. Use a mesh or a Track Tools curve that generates a mesh.")
+        if view_layer.objects.get(source.name) is None or not source.visible_get():
+            raise ValueError(f"{source.name!r} must be visible in the active view layer.")
+        evaluated = source.evaluated_get(depsgraph)
+        try:
+            mesh = bpy.data.meshes.new_from_object(evaluated, preserve_all_data_layers=True, depsgraph=depsgraph)
+        except RuntimeError as error:
+            raise ValueError(f"Could not bake the evaluated track object {source.name!r}: {error}") from error
+        if not mesh.polygons:
+            raise ValueError(f"{source.name!r} has no mesh faces after its modifiers.")
+        baked.append((source.name, mesh, evaluated.matrix_world.copy()))
+
+    # The master scene's I3D reference loads just the first root node.
+    scene = bpy.context.scene.collection
+    group = bpy.data.objects.new(asset, None)
+    scene.objects.link(group)
+    objects = []
+    for name, mesh, matrix in baked:
+        obj = bpy.data.objects.new(f"{name}_surface", mesh)
+        scene.objects.link(obj)
+        obj.parent = group
+        obj.matrix_world = matrix
+        objects.append(obj)
+    view_layer.update()
+    return objects
+
+
+def preflight(bpy, collection, names, *, track=False, asset="track_surface", game=None):
     scene = bpy.context.scene
     view_layer = bpy.context.view_layer
+    kind = "Track" if track else "Terrain"
     meshes = sorted(obj.name for obj in scene.objects if obj.type == "MESH")
     available = "Mesh objects in this scene: " + (", ".join(repr(name) for name in meshes) or "none")
     if names:
@@ -167,10 +201,23 @@ def preflight(bpy, collection, names):
     else:
         source = next((item for item in scene.collection.children_recursive if item.name == collection), None)
         if source is None:
+            if track:
+                collections = ", ".join(repr(item.name) for item in scene.collection.children_recursive) or "none"
+                raise ValueError(f"No collection named {collection!r} in the active scene. Collections: {collections}.")
             raise ValueError(f"No collection named {collection!r} in the active scene. Use --collection or --object. {available}")
-        objects = [obj for obj in source.all_objects if obj.type != "EMPTY"]
+        ignored_types = {"EMPTY", "CAMERA", "LIGHT"} if track else {"EMPTY"}
+        objects = [obj for obj in source.all_objects if obj.type not in ignored_types]
     if not objects:
+        if track:
+            raise ValueError(f"Collection {collection!r} contains no track objects.")
         raise ValueError(f"Collection {collection!r} contains no terrain meshes. {available}")
+    if track:
+        from pmr_track_materials import SHADER, SHADER_MAPPINGS, TEXTURE_SLOTS, asset_surface
+
+        if game is None or any(not (game / path.removeprefix("$")).is_file()
+                               for path in (SHADER, SHADER_MAPPINGS)):
+            raise ValueError("Pass the Project Motor Racing installation with --game to resolve the track shaders.")
+        objects = bake_track_meshes(bpy, objects, asset)
 
     selected = set(objects)
     errors = []
@@ -198,6 +245,9 @@ def preflight(bpy, collection, names):
                 continue
             if not mesh.uv_layers:
                 errors.append(f"{obj.name!r} has no UV map after modifiers.")
+            if track and any(not -32 <= axis <= 32 for layer in mesh.uv_layers
+                             for corner in layer.data for axis in corner.uv):
+                errors.append(f"{obj.name!r} has UV coordinates outside [-32, 32]. Apply a PMR track asset to prepare its UVs.")
             slots = evaluated.material_slots
             used_slots = {poly.material_index for poly in mesh.polygons}
             textures = set()
@@ -206,13 +256,25 @@ def preflight(bpy, collection, names):
                     errors.append(f"{obj.name!r} has faces without a material in slot {index + 1}.")
                     continue
                 material = slots[index].material
+                if track:
+                    maps = [material.get(f"customTexture_{slot}") for slot in TEXTURE_SLOTS]
+                    surface = asset_surface(material.get("customShader"), material.get("customShaderVariation"), maps)
+                    mappings = material.get("customMappings")
+                    if (not surface or not isinstance(mappings, str)
+                            or mappings.replace("\\", "/").casefold() != SHADER_MAPPINGS.casefold()):
+                        errors.append(f"{obj.name!r} uses {material.name!r} on faces in slot {index + 1}. "
+                                      "Assign a material from PMR Track Materials to the evaluated surface.")
+                    else:
+                        print(f"{obj.name!r} uses PMR {surface} in slot {index + 1}.", flush=True)
                 material_textures = set(material_images(material))
                 custom_textures = [material[key] for key in material.keys()
                                    if key.startswith("customTexture_") and isinstance(material[key], str) and material[key]]
                 for filepath in custom_textures:
-                    if not filepath.startswith(("$data/", "$data\\")) and not Path(
-                        bpy.path.abspath(filepath, library=material.library)
-                    ).is_file():
+                    if filepath.startswith(("$data/", "$data\\")):
+                        exists = not track or (game / filepath[1:].replace("\\", "/")).is_file()
+                    else:
+                        exists = Path(bpy.path.abspath(filepath, library=material.library)).is_file()
+                    if not exists:
                         errors.append(f"{material.name!r} references a missing custom texture: {filepath}")
                 textures.update(material_textures)
                 textures.update(custom_textures)
@@ -226,9 +288,9 @@ def preflight(bpy, collection, names):
                         errors.append(f"{obj.name!r} uses str4_terrainShader and needs a Face Corner, Byte Color attribute named vertexcolor.")
             if not textures:
                 errors.append(f"{obj.name!r} has no image textures on its assigned materials.")
-            print(f"Terrain mesh {obj.name!r} ({len(mesh.polygons):,} faces, {len(used_slots)} material slots)", flush=True)
+            print(f"{kind} mesh {obj.name!r} ({len(mesh.polygons):,} faces, {len(used_slots)} material slots)", flush=True)
             if max(obj.dimensions) > 200:
-                print(f"Warning: {obj.name!r} spans more than 200 Blender units. Review terrain chunking before release.", flush=True)
+                print(f"Warning: {obj.name!r} spans more than 200 Blender units. Review {kind.lower()} chunking before release.", flush=True)
         finally:
             evaluated.to_mesh_clear()
 
@@ -239,8 +301,8 @@ def preflight(bpy, collection, names):
         elif not image.packed_file and not isinstance(source, str) and (source is None or not source.is_file()):
             errors.append(f"Missing image {image.name!r}: {source or '(no path)'}")
     if errors:
-        raise ValueError("Terrain preflight failed:\n  " + "\n  ".join(dict.fromkeys(errors)))
-    print(f"Terrain preflight passed for {len(objects)} mesh object(s).", flush=True)
+        raise ValueError(f"{kind} preflight failed:\n  " + "\n  ".join(dict.fromkeys(errors)))
+    print(f"{kind} preflight passed for {len(objects)} mesh object(s).", flush=True)
     return objects, images
 
 
@@ -341,6 +403,28 @@ def export_blender(bpy, args, objects, images):
     shapes = converted.find("Shapes")
     if shapes is None or shapes.get("externalShapesFile") != shape_file.name:
         raise ValueError("The converted terrain I3D does not reference its generated shapes file.")
+    if args.track:
+        validate_exported_track(converted, objects)
+
+
+def validate_exported_track(root, objects):
+    from pmr_track_materials import TEXTURE_SLOTS, asset_surface
+
+    scene = root.find("Scene")
+    shapes = scene.findall(".//Shape")
+    if len(scene) != 1 or {shape.get("name") for shape in shapes} != {obj.name for obj in objects}:
+        raise ValueError("The track I3D needs all selected surfaces under a single scene root.")
+    files = {entry.get("fileId"): entry.get("filename") for entry in root.findall("Files/File")}
+    materials = {entry.get("materialId"): entry for entry in root.findall("Materials/Material")}
+    for shape in shapes:
+        for material_id in re.split(r"[\s,]+", shape.get("materialIds", "").strip()):
+            material = materials.get(material_id)
+            if material is not None:
+                maps = {item.get("name"): files.get(item.get("fileId")) for item in material.findall("Custommap")}
+                if asset_surface(files.get(material.get("customShaderId")), material.get("customShaderVariation"),
+                                 [maps.get(slot) for slot in TEXTURE_SLOTS]):
+                    continue
+            raise ValueError(f"The converted track shape {shape.get('name')!r} is missing a PMR asset pack material.")
 
 
 def package_assets(output, game, objects):
@@ -391,11 +475,15 @@ def worker(argv):
     parser = argparse.ArgumentParser()
     parser.add_argument("--collection", required=True)
     parser.add_argument("--object", action="append", default=[])
+    parser.add_argument("--track", action="store_true")
+    parser.add_argument("--asset", default="track_surface")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--exporter", type=Path)
     parser.add_argument("--game", type=Path)
     args = parser.parse_args(argv)
-    objects, images = preflight(bpy, args.collection, args.object)
+    if args.track:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+    objects, images = preflight(bpy, args.collection, args.object, track=args.track, asset=args.asset, game=args.game)
     if args.output:
         export_blender(bpy, args, objects, images)
 
@@ -404,7 +492,9 @@ def run_blender(args, output=None):
     blender = args.blender or PROGRAM_FILES / f"Blender Foundation/Blender {args.blender_version}/blender.exe"
     command = [str(blender), "--background", "--factory-startup", "--disable-autoexec", str(args.blend),
                "--python-exit-code", "1", "--python", str(Path(__file__).resolve()), "--", "--worker",
-               "--collection", args.collection or "terrain"]
+               "--collection", args.collection, "--asset", args.asset]
+    if args.track:
+        command.append("--track")
     for name in args.object or []:
         command.extend(["--object", name])
     for option, value in (("--output", output), ("--exporter", args.exporter), ("--game", args.game)):
@@ -412,25 +502,32 @@ def run_blender(args, output=None):
             command.extend([option, str(value)])
     result = subprocess.run(command)
     if result.returncode:
-        raise ValueError(f"Blender exited with code {result.returncode}. See the terrain diagnostics above.")
+        raise ValueError(f"Blender exited with code {result.returncode}. See the export diagnostics above.")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--blend", required=True, type=Path, help="Saved Blender file")
     parser.add_argument("--mod", type=Path, help="PMR mod folder containing modDesc.xml")
+    parser.add_argument("--track", action="store_true", help="Bake and export the track surfaces in a collection")
     selection = parser.add_mutually_exclusive_group()
-    selection.add_argument("--collection", help="Exact Blender collection name (default: terrain)")
-    selection.add_argument("--object", action="append", help="Exact Blender mesh object name. Repeat for multiple meshes.")
+    selection.add_argument("--collection", help="Exact Blender collection name (default: terrain, or track with --track)")
+    selection.add_argument("--object", action="append", help="Exact terrain mesh object name. Repeat for multiple meshes.")
     blender = parser.add_mutually_exclusive_group()
     blender.add_argument("--blender-version", choices=("4.5", "4.0"), default="4.5", help="Installed Blender version (default: 4.5)")
     blender.add_argument("--blender", type=Path, help="Path to a specific Blender executable")
     parser.add_argument("--exporter", type=Path, help="PMR GIANTS exporter folder. Defaults to Blender's io_export_i3d add-on.")
     parser.add_argument("--game", type=Path, help="PMR install folder. Defaults to the standard Steam location if present.")
-    parser.add_argument("--asset", default="terrain_mesh", help="Terrain asset name in the mod (default: terrain_mesh)")
+    parser.add_argument("--asset", help="Asset name in the mod (default: terrain_mesh, or track_surface with --track)")
     parser.add_argument("--validate-only", action="store_true", help="Check the Blender selection without writing any files")
     parser.add_argument("--replace", action="store_true", help="Replace a previous export with this asset name")
     args = parser.parse_args()
+    kind = "track" if args.track else "terrain"
+    if args.track and args.object:
+        parser.error("--track requires a collection. Use --collection to override the default name 'track'.")
+    args.collection = args.collection or kind
+    if args.asset is None:
+        args.asset = "track_surface" if args.track else "terrain_mesh"
     if not args.validate_only and args.mod is None:
         parser.error("--mod is required for an export.")
     if not re.fullmatch(r"[a-z0-9][a-z0-9_]*", args.asset) or re.fullmatch(r"con|prn|aux|nul|com[1-9]|lpt[1-9]", args.asset):
@@ -463,8 +560,8 @@ def main():
             terrain.mkdir(exist_ok=True)
             publish(master, target, bundle, args.replace)
     except (OSError, ValueError, KeyError, ET.ParseError) as error:
-        parser.exit(1, f"Terrain export failed. {error}\n")
-    print(f"Exported terrain asset: {target / (args.asset + '.i3d')}")
+        parser.exit(1, f"{kind.capitalize()} export failed. {error}\n")
+    print(f"Exported {kind} asset: {target / (args.asset + '.i3d')}")
     print(f"Open the lit track scene in GIANTS Editor: {master}")
 
 
