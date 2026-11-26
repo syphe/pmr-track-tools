@@ -311,7 +311,8 @@ def export_blender(bpy, args, objects, images):
     }.items():
         setattr(settings, key, value)
     if args.game:
-        settings.I3D_gameLocationDisplay = str(args.game)
+        # The PMR exporter resolves $data shader paths by appending data/... to this string.
+        settings.I3D_gameLocationDisplay = args.game.as_posix() + "/"
 
     exporter = addon.i3d_export
     # Both PMR builds read selection and visibility from the UI. Supply their
