@@ -1,13 +1,14 @@
 """Create an empty, editable PMR track mod from the PMR1 Test Track layout."""
 
 import argparse
+import json
 from pathlib import Path
 import re
-import tempfile
 import unicodedata
 import xml.etree.ElementTree as ET
 
 from pmr_i3d import ensure_directional_light
+from pmr_staging import staging_directory
 
 
 DEFAULT_TEMPLATE = Path(__file__).resolve().with_name("PMR1_Test_track")
@@ -125,14 +126,25 @@ def build_scene(source, source_layout, track_id):
     return root
 
 
-def scaffold(template, output_dir, track_id, name, author):
+def scaffold(template, output_dir, track_id, name, author, blend=None):
     template = template.resolve()
-    output_dir = output_dir.resolve()
-    target = output_dir / f"PMR1_{track_id}"
+    target = output_dir.resolve()
     if target.is_relative_to(template):
         raise ValueError("Choose an output directory outside the template mod.")
-    if target.exists() or target.is_symlink():
-        raise FileExistsError(f"Mod folder already exists: {target}")
+    if target.exists() and not target.is_dir():
+        raise NotADirectoryError(target)
+    if blend is not None:
+        source = blend.resolve(strict=True)
+        if source.suffix.lower() != ".blend" or not source.is_file():
+            raise ValueError(f"Pass the saved Blender scene from LidarToolbox: {source}")
+        blend_path = source.relative_to(target) if source.is_relative_to(target) else source
+    else:
+        blend_path = Path(f"{track_id}.blend")
+    entries = ("modDesc.xml", "track.toml", track_id)
+    for entry in entries:
+        path = target / entry
+        if path.exists() or path.is_symlink():
+            raise FileExistsError(f"Track project already contains {path.name}: {target}")
 
     manifest, definition, layout, scene = read_template(template)
     source_layout = layout.find("parameters/parameter[@name='LayoutNodeName']").attrib["value"]
@@ -143,9 +155,10 @@ def scaffold(template, output_dir, track_id, name, author):
         f"{track_id}/{track_id}.i3d": build_scene(scene, source_layout, track_id),
     }
 
-    output_dir.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix=".pmr-scaffold-", dir=output_dir) as directory:
-        mod = Path(directory) / target.name
+    target.parent.mkdir(parents=True, exist_ok=True)
+    parent = target if target.exists() else target.parent
+    with staging_directory(parent, ".pmr-scaffold-") as directory:
+        mod = directory / target.name
         track = mod / track_id
         for folder in (*ASSET_FOLDERS, f"ai/{LAYOUT_ID}"):
             (track / folder).mkdir(parents=True, exist_ok=True)
@@ -156,7 +169,19 @@ def scaffold(template, output_dir, track_id, name, author):
             path.parent.mkdir(parents=True, exist_ok=True)
             ET.indent(root, space="  ")
             ET.ElementTree(root).write(path, encoding="utf-8", xml_declaration=True)
-        mod.rename(target)
+        (mod / "track.toml").write_text(f'blend = {json.dumps(blend_path.as_posix())}\n', encoding="utf-8")
+        if not target.exists():
+            mod.rename(target)
+        else:
+            published = []
+            try:
+                for entry in entries:
+                    (mod / entry).rename(target / entry)
+                    published.append(entry)
+            except OSError:
+                for entry in reversed(published):
+                    (target / entry).rename(mod / entry)
+                raise
     return target
 
 
@@ -166,9 +191,10 @@ def main():
         epilog="The track is inactive. Add the Blender mesh and gameplay data before testing in PMR.",
     )
     parser.add_argument("--name", required=True, help="Display name for the new track")
-    parser.add_argument("--output-dir", required=True, type=Path, help="Parent folder for PMR1_<track-id>")
+    parser.add_argument("--output-dir", required=True, type=Path, help="Track project folder")
     parser.add_argument("--track-id", help="Folder and file ID, derived from the display name by default")
     parser.add_argument("--author", default="", help="Author to record in the new mod")
+    parser.add_argument("--blend", type=Path, help="Saved Blender scene to use as the track input")
     parser.add_argument("--template", type=Path, default=DEFAULT_TEMPLATE,
                         help="Extracted PMR test mod folder containing modDesc.xml (default: beside this script)")
     args = parser.parse_args()
@@ -186,7 +212,7 @@ def main():
         parser.error("Choose a --track-id that Windows allows as a folder name.")
 
     try:
-        target = scaffold(args.template, args.output_dir, track_id, name, args.author.strip())
+        target = scaffold(args.template, args.output_dir, track_id, name, args.author.strip(), args.blend)
     except (OSError, ValueError, ET.ParseError, KeyError, AttributeError) as error:
         parser.error(f"Could not create the track scaffold: {error}")
     print(f"Created {target}")

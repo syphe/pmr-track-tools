@@ -10,7 +10,6 @@ import re
 import shutil
 import subprocess
 import sys
-import tempfile
 import xml.etree.ElementTree as ET
 
 
@@ -31,7 +30,7 @@ def write_xml(root, path):
     ET.ElementTree(root).write(path, encoding="utf-8", xml_declaration=True)
 
 
-def master_scene(mod):
+def definition_path(mod):
     manifest = xml_root(mod / "modDesc.xml")
     definitions = manifest.findall("tracks/tdef")
     if manifest.get("titleId") != "pmr1" or len(definitions) != 1:
@@ -39,6 +38,11 @@ def master_scene(mod):
     tdef = (mod / definitions[0].attrib["path"].replace("\\", "/")).resolve()
     if not tdef.is_relative_to(mod):
         raise ValueError("The track definition points outside the mod folder.")
+    return tdef
+
+
+def master_scene(mod):
+    tdef = definition_path(mod)
     track_file = xml_root(tdef).find("parameters/parameter[@name='TrackFile']")
     if track_file is None:
         raise ValueError(f"The track definition has no TrackFile entry: {tdef}")
@@ -84,7 +88,7 @@ def add_reference(root, relative_asset, asset):
                   nodeId=next_node_id(root.find("Scene")))
 
 
-def publish(master, target, bundle, replace):
+def publish(master, target, bundle, updated_master, replace):
     from pmr_i3d import ensure_directional_light
 
     lock = master.with_name(f".{master.name}.terrain-export.lock")
@@ -98,7 +102,6 @@ def publish(master, target, bundle, replace):
         relative_asset = (target / f"{target.name}.i3d").relative_to(master.parent).as_posix()
         add_reference(root, relative_asset, target.name)
         ensure_directional_light(root.find("Scene"), root.find(MANAGED_LAYOUT))
-        updated_master = bundle.parent / "master.i3d"
         write_xml(root, updated_master)
         # Keep the previous bundle outside the staging directory so it also
         # survives a failed rollback (for example if the editor holds a file open).
@@ -506,6 +509,8 @@ def run_blender(args, output=None):
 
 
 def main(argv=None):
+    from pmr_staging import staging_directory
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--blend", required=True, type=Path, help="Saved Blender file")
     parser.add_argument("--mod", type=Path, help="PMR mod folder containing modDesc.xml")
@@ -553,12 +558,13 @@ def main(argv=None):
         target = terrain / args.asset
         if (target.exists() or target.is_symlink()) and not args.replace:
             raise FileExistsError(f"Terrain output already exists: {target}. Use --replace to re-export it.")
-        with tempfile.TemporaryDirectory(prefix=".terrain-export-", dir=master.parent) as directory:
-            bundle = Path(directory) / args.asset
+        terrain.mkdir(exist_ok=True)
+        with staging_directory(terrain, ".terrain-export-") as directory:
+            bundle = directory / args.asset
             bundle.mkdir()
             run_blender(args, bundle / f"{args.asset}.i3d")
-            terrain.mkdir(exist_ok=True)
-            publish(master, target, bundle, args.replace)
+            with staging_directory(master.parent, ".terrain-master-") as master_stage:
+                publish(master, target, bundle, master_stage / "master.i3d", args.replace)
     except (OSError, ValueError, KeyError, ET.ParseError) as error:
         parser.exit(1, f"{kind.capitalize()} export failed. {error}\n")
     print(f"Exported {kind} asset: {target / (args.asset + '.i3d')}")

@@ -8,14 +8,14 @@ import re
 import shutil
 import subprocess
 import sys
-import tempfile
 import xml.etree.ElementTree as ET
 import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from export_pmr_terrain import DEFAULT_GAME, MANAGED_LAYOUT, PROGRAM_FILES, master_scene, write_xml, xml_root
+from export_pmr_terrain import DEFAULT_GAME, MANAGED_LAYOUT, PROGRAM_FILES, definition_path, master_scene, write_xml, xml_root
 from export_pmr_terrain import main as export_surface
 from pmr_i3d import find_directional_light, next_node_id
+from pmr_staging import staging_directory
 
 
 BLENDER = PROGRAM_FILES / "Blender Foundation/Blender 4.5/blender.exe"
@@ -88,7 +88,12 @@ def read_guides(scene):
     def route(kind, markers):
         items = collection(f"{kind}_spline")
         closed = kind == "track"
-        paths = {name: curve_points(items.get(f"{kind}_{name}"), closed) for name in SIDES}
+        paths = {}
+        for name in SIDES:
+            obj = items.get(f"{kind}_{name}")
+            if obj is None:
+                raise ValueError(f"Missing {kind}_{name} in {GUIDES}/{kind}_spline. Complete the Blender guides and refresh splines.")
+            paths[name] = curve_points(obj, closed)
         centre = paths[SIDES[0]]
         distances = []
         for marker in markers:
@@ -346,12 +351,22 @@ def populate_scene(master, guides):
     write_xml(root, master)
 
 
-def definition_path(mod):
-    path = xml_root(mod / "modDesc.xml").find("tracks/tdef").attrib["path"]
-    definition = (mod / path).resolve()
-    if not definition.is_relative_to(mod):
-        raise ValueError("The track definition must be inside the mod.")
-    return definition
+def stage_project(source, destination):
+    definition = definition_path(source)
+    track = definition.parent.parent
+    if track.parent != source or not master_scene(source).is_relative_to(track):
+        raise ValueError("Put the track definition and master I3D in a single asset folder under the project root.")
+    destination.mkdir()
+    shutil.copy2(source / "modDesc.xml", destination / "modDesc.xml")
+    shutil.copytree(track, destination / track.name, ignore=shutil.ignore_patterns(".*"))
+    icon = xml_root(source / "modDesc.xml").findtext("iconFilename")
+    if icon:
+        path = (source / icon.replace("\\", "/")).resolve()
+        if not path.is_relative_to(source) or path.suffix.lower() != ".dds" or not path.is_file():
+            raise ValueError(f"The mod icon must be a DDS file inside the project: {icon}")
+        output = destination / path.relative_to(source)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(path, output)
 
 
 def update_parameter(parameters, name, kind, value):
@@ -368,15 +383,16 @@ def build_metadata(mod, source, guides, name, identity):
     source_definition = definition_path(source)
     track_dir = definition.parent.parent
     source_dir = source_definition.parent.parent
-    manifest = xml_root(mod / "modDesc.xml")
-    manifest.find("title/en").text = name
-    manifest.find("description/en").text = "Local Blender track and gameplay test build."
-    icon = manifest.find("iconFilename")
-    if icon is None:
-        icon = ET.SubElement(manifest, "iconFilename")
-    icon.text = "icon.dds"
-    shutil.copyfile(source / "icon.dds", mod / "icon.dds")
-    write_xml(manifest, mod / "modDesc.xml")
+    if source != mod:
+        manifest = xml_root(mod / "modDesc.xml")
+        manifest.find("title/en").text = name
+        manifest.find("description/en").text = "Local Blender track and gameplay test build."
+        icon = manifest.find("iconFilename")
+        if icon is None:
+            icon = ET.SubElement(manifest, "iconFilename")
+        icon.text = "icon.dds"
+        shutil.copyfile(source / "icon.dds", mod / "icon.dds")
+        write_xml(manifest, mod / "modDesc.xml")
 
     settings = xml_root(source_definition)
     parameters = settings.find("parameters")
@@ -384,15 +400,18 @@ def build_metadata(mod, source, guides, name, identity):
     game_min = (lower[0] - 32, lower[2] - 32, -upper[1] - 32)
     game_max = (upper[0] + 32, upper[2] + 32, -lower[1] + 32)
     for key, kind, value in (
-        ("Name", "string", name), ("ID", "string", f"ID_{identity}"), ("Active", "boolean", "true"),
-        ("TrackFile", "string", "../" + master_scene(mod).name),
+        ("Name", "string", name), ("Active", "boolean", "true"),
         ("globalEnvMapPos", "string", vector(game_position(guides["grids"][0][0]))),
         ("cullingGridMin", "string", vector(game_min)), ("cullingGridMax", "string", vector(game_max)),
     ):
         update_parameter(parameters, key, kind, value)
+    if source != mod:
+        update_parameter(parameters, "ID", "string", f"ID_{identity}")
+        update_parameter(parameters, "TrackFile", "string", "../" + master_scene(mod).name)
     write_xml(settings, definition)
-    shutil.copytree(source_dir / "environment", track_dir / "environment", dirs_exist_ok=True)
-    shutil.copyfile(source_definition.parent / "trackLogo.dds", definition.parent / "trackLogo.dds")
+    if source != mod:
+        shutil.copytree(source_dir / "environment", track_dir / "environment", dirs_exist_ok=True)
+        shutil.copyfile(source_definition.parent / "trackLogo.dds", definition.parent / "trackLogo.dds")
 
     layouts = definition.parent / "layouts"
     layout = xml_root(source_definition.parent / "layouts" / f"{source_definition.stem}_1.xml")
@@ -504,14 +523,18 @@ def main(argv):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--blend", type=Path, required=True)
     parser.add_argument("--mod", type=Path, required=True, help="Editable scaffold with exported terrain and track")
-    parser.add_argument("--metadata-mod", type=Path, required=True, help="Existing mod with complete track metadata and climate")
+    inputs = parser.add_mutually_exclusive_group(required=True)
+    inputs.add_argument("--metadata-mod", type=Path, help="Existing mod with complete track metadata and climate")
+    inputs.add_argument("--project-root", action="store_true", help="Read the manifest and assets directly from --mod")
     parser.add_argument("--output", type=Path, required=True, help="Output ZIP named PMR1_<name>.zip")
-    parser.add_argument("--name", required=True, help="Track name shown in the game")
+    parser.add_argument("--name", help="Track name for the legacy build mode")
     parser.add_argument("--game", type=Path, default=DEFAULT_GAME)
     parser.add_argument("--blender", type=Path, default=BLENDER)
     parser.add_argument("--exporter", type=Path, default=Path.home() / "AppData/Roaming/Blender Foundation/Blender/4.5/scripts/addons/io_export_i3d")
     parser.add_argument("--replace", action="store_true")
     args = parser.parse_args(argv)
+    if not args.project_root and not args.name:
+        parser.error("--metadata-mod requires --name.")
     output = args.output.resolve()
     if output.suffix.lower() != ".zip" or not re.fullmatch(r"PMR1_[A-Za-z0-9_]+", output.stem):
         parser.error("--output must be named PMR1_<name>.zip.")
@@ -520,14 +543,28 @@ def main(argv):
     try:
         from PIL import Image  # noqa: F401
         options = {name: getattr(args, name).resolve(strict=True) for name in
-                   ("blend", "mod", "metadata_mod", "game", "blender", "exporter")}
-        if output.is_relative_to(options["mod"]):
+                   ("blend", "mod", "game", "blender", "exporter")}
+        source = options["mod"]
+        if not args.project_root and output.is_relative_to(source):
             raise ValueError("Write the ZIP beside or outside the editable mod.")
+        if args.project_root and output.is_relative_to(definition_path(source).parent.parent):
+            raise ValueError("Write the ZIP outside the track asset folder.")
         converter = (options["exporter"] / "util/i3dConverter.exe").resolve(strict=True)
-        with tempfile.TemporaryDirectory(prefix=".pmr-playtest-", dir=output.parent) as folder:
-            stage = Path(folder)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        with staging_directory(output.parent, ".pmr-playtest-") as stage:
             mod = stage / "mod"
-            shutil.copytree(options["mod"], mod)
+            if args.project_root:
+                stage_project(source, mod)
+                metadata = mod
+                name = xml_root(mod / "modDesc.xml").findtext("title/en")
+                if not name:
+                    raise ValueError("The project modDesc.xml needs a title/en.")
+                identity = None
+            else:
+                shutil.copytree(source, mod)
+                metadata = args.metadata_mod.resolve(strict=True)
+                name = args.name
+                identity = output.stem.removeprefix("PMR1_").lower()
             master = master_scene(mod)
             report = stage / "guides.json"
             worker = [str(options["blender"]), "--background", "--factory-startup", "--disable-autoexec",
@@ -540,8 +577,7 @@ def main(argv):
             export_surface(exporter)
             export_surface([*exporter, "--track"])
             populate_scene(master, guides)
-            identity = output.stem.removeprefix("PMR1_").lower()
-            build_metadata(mod, options["metadata_mod"], guides, args.name, identity)
+            build_metadata(mod, metadata, guides, name, identity)
             use_dds_textures(master.parent)
             convert(master.parent / GROUND, converter, options["game"])
             convert(master, converter, options["game"])

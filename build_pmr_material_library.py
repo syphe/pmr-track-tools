@@ -10,13 +10,19 @@ import bpy
 
 TRACKS = Path(__file__).resolve().parent
 sys.path.insert(0, str(TRACKS))
-from pmr_track_materials import SHADER, SHADER_MAPPINGS, SURFACES, TEXTURE_SLOTS
+from pmr_track_materials import (
+    DEFAULT_GAME, KERB_UV_PROPERTY, SHADER, SHADER_MAPPINGS, SURFACES, TEXTURE_SLOTS,
+    game_kerbs, kerb_texture_files, test_kerbs,
+)
+from pmr_kerb_index import write_kerb_index
 
 DEFAULT_TEXTURES = TRACKS / "PMR1_Test_track" / "PMR1_Test_track" / "terrain" / "textures"
 DEFAULT_LIBRARY = TRACKS / "PMR Track Materials"
 CATALOG_NAMESPACE = UUID("c61dc814-2edc-4f8f-bfeb-dae4c601ab30")
 MATERIALS = "Surface Materials"
 CURVES = "Drag onto Track Tools"
+KERB_MATERIALS = MATERIALS + "/Kerbs"
+KERB_CURVES = CURVES + "/Kerbs"
 
 
 def add_node(tree, node_type, label, x, y):
@@ -39,7 +45,26 @@ def mark_asset(data, catalog, description, surface):
     metadata.tags.new(surface)
 
 
-def build_material(surface, paths, metres):
+def kerb_coordinates(tree, uv, mapping):
+    length_scale, width_scale, width_offset, along_v = mapping
+    axes = add_node(tree, "ShaderNodeSeparateXYZ", "Track Tools length (U) and width (V)", -1040, 150)
+    tree.links.new(uv, axes.inputs[0])
+    length = add_node(tree, "ShaderNodeMath", "Repeats along the kerb", -850, 270)
+    length.operation = "MULTIPLY"
+    length.inputs[1].default_value = -length_scale if along_v else length_scale
+    tree.links.new(axes.outputs["X"], length.inputs[0])
+    width = add_node(tree, "ShaderNodeMath", "Painted strip across the profile", -850, 60)
+    width.operation = "MULTIPLY_ADD"
+    width.inputs[1].default_value = width_scale
+    width.inputs[2].default_value = width_offset
+    tree.links.new(axes.outputs["Y"], width.inputs[0])
+    result = add_node(tree, "ShaderNodeCombineXYZ", "Kerb texture UV", -670, 220)
+    tree.links.new(length.outputs[0], result.inputs["Y" if along_v else "X"])
+    tree.links.new(width.outputs[0], result.inputs["X" if along_v else "Y"])
+    return result.outputs[0]
+
+
+def build_material(surface, paths, metres, *, catalog=MATERIALS, note="", kerb_uv=None):
     material = bpy.data.materials.new(f"PMR {surface}")
     material.use_nodes = True
     tree = material.node_tree
@@ -48,7 +73,8 @@ def build_material(surface, paths, metres):
     tree.nodes.get("Material Output").location = (930, 160)
 
     if metres is None:
-        coordinates = add_node(tree, "ShaderNodeTexCoord", "Track Tools UVs", -880, 150).outputs["UV"]
+        x = -1240 if kerb_uv else -880
+        coordinates = add_node(tree, "ShaderNodeTexCoord", "Mesh UVs", x, 150).outputs["UV"]
     else:
         position = add_node(tree, "ShaderNodeNewGeometry", "World position", -1050, 150)
         scale = add_node(tree, "ShaderNodeVectorMath", f"Repeat every {metres:g} m", -830, 150)
@@ -56,6 +82,10 @@ def build_material(surface, paths, metres):
         scale.inputs["Scale"].default_value = 1 / metres
         tree.links.new(position.outputs["Position"], scale.inputs[0])
         coordinates = scale.outputs["Vector"]
+
+    if kerb_uv:
+        coordinates = kerb_coordinates(tree, coordinates, kerb_uv)
+        material[KERB_UV_PROPERTY] = kerb_uv
 
     material["customShader"] = SHADER
     material["customMappings"] = SHADER_MAPPINGS
@@ -87,8 +117,7 @@ def build_material(surface, paths, metres):
     normal_map = add_node(tree, "ShaderNodeNormalMap", "Surface normal", -170, -310)
     tree.links.new(normal.outputs["Color"], normal_map.inputs["Color"])
     tree.links.new(normal_map.outputs["Normal"], shader.inputs["Normal"])
-    mark_asset(material, MATERIALS,
-               f"{surface} using PMR1 Test Track textures and the PMR terrain shader.", surface)
+    mark_asset(material, catalog, note or f"{surface} using PMR1 Test Track textures and the PMR terrain shader.", surface)
     return material, albedo.image
 
 
@@ -174,7 +203,7 @@ def build_export_channels():
     return group
 
 
-def build_modifier(surface, material, export_channels):
+def build_modifier(surface, material, export_channels, catalog=CURVES):
     group = geometry_group(f"Apply PMR {surface}")
     group.is_modifier = True
     socket = group.interface.new_socket(name="Material", in_out="INPUT", socket_type="NodeSocketMaterial")
@@ -188,49 +217,85 @@ def build_modifier(surface, material, export_channels):
     group.links.new(channels.outputs["Geometry"], assign.inputs["Geometry"])
     group.links.new(inputs.outputs["Material"], assign.inputs["Material"])
     group.links.new(assign.outputs["Geometry"], output.inputs["Geometry"])
-    mark_asset(group, CURVES, f"Drop onto the generated Track Tools mesh to apply {surface}.", surface)
+    mark_asset(group, catalog, f"Drop onto the generated Track Tools mesh to apply {surface}.", surface)
     return group
 
 
-def set_previews(image, assets):
+def image_thumbnail(image, size=128):
     # Show the source texture in the browser without packing the texture files.
     thumbnail = image.copy()
     try:
-        thumbnail.scale(128, 128)
-        pixels = list(thumbnail.pixels[:])
-        for asset in assets:
-            preview = asset.preview_ensure()
-            preview.image_size = (128, 128)
-            preview.image_pixels_float = pixels
+        thumbnail.scale(size, size)
+        return list(thumbnail.pixels[:])
     finally:
         bpy.data.images.remove(thumbnail)
+        image.buffers_free()
+
+
+def set_previews(pixels, assets):
+    for asset in assets:
+        preview = asset.preview_ensure()
+        preview.image_size = (128, 128)
+        preview.image_pixels_float = pixels
 
 
 def main(argv):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--textures", type=Path, default=DEFAULT_TEXTURES,
                         help="Terrain texture folder from an extracted PMR1 Test Track")
+    parser.add_argument("--game", type=Path, default=DEFAULT_GAME,
+                        help="Project Motor Racing installation for additional kerb textures")
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_LIBRARY, help="Asset library directory")
     args = parser.parse_args(argv)
-    paths = {name: tuple((args.textures / f"{stem}.dds").resolve(strict=True) for stem in sources[:3])
-             for name, sources in SURFACES.items()}
+    game = args.game.resolve()
+    installed_kerbs, installed_textures = game_kerbs(game)
+    test_textures = args.textures.resolve(strict=True)
+    kerbs = test_kerbs(test_textures) + installed_kerbs
 
     bpy.ops.wm.read_factory_settings(use_empty=True)
     bpy.context.preferences.filepaths.save_version = 0
     export_channels = build_export_channels()
     for name, sources in SURFACES.items():
-        material, albedo = build_material(name, paths[name], sources[3])
+        if name == "Kerb":
+            continue  # The legacy material is now named Kerb Flat in the browser.
+        paths = tuple((test_textures / f"{stem}.dds").resolve(strict=True) for stem in sources[:3])
+        material, albedo = build_material(name, paths, sources[3])
         modifier = build_modifier(name, material, export_channels)
-        set_previews(albedo, (material, modifier))
+        set_previews(image_thumbnail(albedo), (material, modifier))
+
+    catalogs = {MATERIALS, CURVES, KERB_MATERIALS, KERB_CURVES}
+    albedo_previews = {}
+    for kerb in kerbs:
+        subcatalog = kerb.catalog if kerb.uv else f"{kerb.catalog}/Original UV Layout"
+        material_catalog = f"{KERB_MATERIALS}/{subcatalog}"
+        note = f"{kerb.note}. Source: {kerb.paths[0].name}."
+        material, albedo = build_material(kerb.name, kerb.paths, None, catalog=material_catalog,
+                                          note=note, kerb_uv=kerb.uv)
+        catalogs.add(material_catalog)
+        assets = [material]
+        if kerb.uv:
+            modifier_catalog = f"{KERB_CURVES}/{kerb.catalog}"
+            assets.append(build_modifier(kerb.name, material, export_channels, modifier_catalog))
+            catalogs.add(modifier_catalog)
+        if kerb.paths[0] not in albedo_previews:
+            albedo_previews[kerb.paths[0]] = image_thumbnail(albedo)
+        set_previews(albedo_previews[kerb.paths[0]], assets)
 
     output = args.output_dir.resolve()
     output.mkdir(parents=True, exist_ok=True)
+    source_textures = [
+        ("PMR Test Track", test_textures, kerb_texture_files(test_textures)),
+        ("Steam", game, installed_textures),
+    ]
+    write_kerb_index(output / "Kerb Texture Index.html", kerbs, source_textures, albedo_previews)
     (output / "blender_assets.cats.txt").write_text(
-        "VERSION 1\n\n" + "".join(f"{catalog_id(name)}:{name}:{name}\n" for name in (MATERIALS, CURVES)),
+        "VERSION 1\n\n" + "".join(f"{catalog_id(name)}:{name}:{name.rsplit('/', 1)[-1]}\n"
+                                  for name in sorted(catalogs)),
         encoding="utf-8",
     )
     bpy.ops.wm.save_as_mainfile(filepath=str(output / "PMR Track Materials.blend"),
                                relative_remap=False, compress=True)
+    print(f"Indexed {sum(len(paths) for _, _, paths in source_textures)} textures and built {len(kerbs)} kerb materials.")
 
 
 if __name__ == "__main__":
