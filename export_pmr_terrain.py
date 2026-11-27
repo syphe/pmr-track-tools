@@ -505,7 +505,7 @@ def run_blender(args, output=None):
         raise ValueError(f"Blender exited with code {result.returncode}. See the export diagnostics above.")
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--blend", required=True, type=Path, help="Saved Blender file")
     parser.add_argument("--mod", type=Path, help="PMR mod folder containing modDesc.xml")
@@ -521,7 +521,7 @@ def main():
     parser.add_argument("--asset", help="Asset name in the mod (default: terrain_mesh, or track_surface with --track)")
     parser.add_argument("--validate-only", action="store_true", help="Check the Blender selection without writing any files")
     parser.add_argument("--replace", action="store_true", help="Replace a previous export with this asset name")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     kind = "track" if args.track else "terrain"
     if args.track and args.object:
         parser.error("--track requires a collection. Use --collection to override the default name 'track'.")
