@@ -20,6 +20,7 @@ from pmr_i3d import find_directional_light, next_node_id
 
 BLENDER = PROGRAM_FILES / "Blender Foundation/Blender 4.5/blender.exe"
 GUIDES = "pmr_gameplay"
+CONFORMED_TERRAIN = "pmr_terrain_conformed"
 LOCATOR = "$data/core/vehiclePlacement/grid_locator.i3d"
 SIDES = ("centre_spline", "left_spline", "right_spline")
 GROUND = "csm/preview_ground.i3d"
@@ -170,22 +171,32 @@ def write_collision(bpy, guides, destination):
     def ray(tree, xy):
         return tree.ray_cast(Vector((xy[0], xy[1], ray_height)), down)[0]
 
-    gaps = []
-    for point in road[::max(1, len(road) // 3000)]:
-        hit = ray(terrain, point)
-        if hit is None:
-            raise ValueError(f"The track leaves the collision terrain at {point[:2]}.")
-        gaps.append(point[2] - hit.z)
-    if min(gaps) < -0.03 or max(gaps) > 0.25:
-        raise ValueError(f"Conform the visible road to the terrain before exporting. Sampled clearance is "
-                         f"{min(gaps):.3f} to {max(gaps):.3f} m. Aim for about 0.05 m.")
+    conformed = bool(scene.get(CONFORMED_TERRAIN))
+    road_centres = road[road_triangles].mean(axis=1)
+    if conformed:
+        for point in road_centres:
+            if ray(terrain, point) is not None:
+                raise ValueError(f"The conformed terrain still covers the road at {point[:2]}.")
+        surface_report = f"Validated {len(road_triangles):,} asphalt collision triangles over the terrain cutout"
+    else:
+        gaps = []
+        for point in road[::max(1, len(road) // 3000)]:
+            hit = ray(terrain, point)
+            if hit is None:
+                raise ValueError(f"The track leaves the collision terrain at {point[:2]}.")
+            gaps.append(point[2] - hit.z)
+        if min(gaps) < -0.03 or max(gaps) > 0.25:
+            raise ValueError(f"The road needs clearance above the terrain. Sampled clearance is "
+                             f"{min(gaps):.3f} to {max(gaps):.3f} m. Aim for about 0.05 m.")
+        surface_report = f"Validated road clearance ({min(gaps):.3f} to {max(gaps):.3f} m)"
 
     for group in ("grids", "pits"):
         for i, (location, _) in enumerate(guides[group], 1):
-            hit = ray(terrain, location)
+            road_hit = ray(asphalt, location)
+            hit = road_hit if conformed and road_hit is not None else ray(terrain, location)
             if hit is None or abs(hit.z - location[2]) > 0.20:
-                raise ValueError(f"{group} slot {i} must sit on the terrain.")
-            if group == "grids" and ray(asphalt, location) is None:
+                raise ValueError(f"{group} slot {i} must sit on the collision surface.")
+            if group == "grids" and road_hit is None:
                 raise ValueError(f"Grid slot {i} is outside the rendered road.")
     missed = [p for p in guides["track"]["paths"][SIDES[0]] if ray(asphalt, p) is None]
     if missed:
@@ -210,35 +221,37 @@ def write_collision(bpy, guides, destination):
         along = delta @ (math.cos(angle), math.sin(angle))
         across = delta @ (-math.sin(angle), math.cos(angle))
         kinds[(abs(along) <= 6) & (abs(across) <= 9)] = 3
-    rmin, rmax = road[:, :2].min(axis=0), road[:, :2].max(axis=0)
-    for i in np.flatnonzero(((centres[:, :2] >= rmin) & (centres[:, :2] <= rmax)).all(axis=1)):
-        if ray(asphalt, centres[i]) is not None:
-            kinds[i] = 2
+    if not conformed:
+        rmin, rmax = road[:, :2].min(axis=0), road[:, :2].max(axis=0)
+        for i in np.flatnonzero(((centres[:, :2] >= rmin) & (centres[:, :2] <= rmax)).all(axis=1)):
+            if ray(asphalt, centres[i]) is not None:
+                kinds[i] = 2
 
     root = ET.Element("i3D", name=destination.name, version="1.6")
     materials = ET.SubElement(root, "Materials")
-    for i, name in enumerate(("grass_csm", "road_csm", "concs_csm"), 1):
-        ET.SubElement(materials, "Material", name=name, materialId=str(i), diffuseColor="0.5 0.5 0.5 1")
+    # GIANTS merges equivalent materials even when their names identify different physics surfaces.
+    for i, (name, color) in enumerate((("grass_csm", "0.25 0.4 0.2 1"),
+                                       ("road_csm", "0.2 0.2 0.2 1"),
+                                       ("concs_csm", "0.65 0.65 0.65 1")), 1):
+        ET.SubElement(materials, "Material", name=name, materialId=str(i), diffuseColor=color)
     shapes = ET.SubElement(root, "Shapes")
     scene_node = ET.SubElement(ET.SubElement(root, "Scene"), "TransformGroup", name="preview_ground", nodeId="1")
-    tiles = np.floor(centres[:, :2] / 150).astype(int)
-    for i, tile in enumerate(np.unique(tiles, axis=0), 1):
-        select = (tiles == tile).all(axis=1)
-        tile_faces, tile_kinds = triangles[select], kinds[select]
-        bounds = land[np.unique(tile_faces)]
+
+    def write_tile(name, vertices, faces, face_kinds):
+        i = len(shapes) + 1
+        bounds = vertices[np.unique(faces)]
         middle = (bounds.min(axis=0) + bounds.max(axis=0)) / 2
-        name = f"ground_{tile[0]}_{tile[1]}"
         shape = ET.SubElement(shapes, "IndexedTriangleSet", name=name, shapeId=str(i),
                               bvCenter=vector(game_position(middle)),
                               bvRadius=f"{np.linalg.norm(bounds - middle, axis=1).max():.8g}")
         v = ET.SubElement(shape, "Vertices")
-        t = ET.SubElement(shape, "Triangles", count=str(len(tile_faces)))
-        materials_used = np.unique(tile_kinds)
+        t = ET.SubElement(shape, "Triangles", count=str(len(faces)))
+        materials_used = np.unique(face_kinds)
         subsets = ET.SubElement(shape, "Subsets", count=str(len(materials_used)))
         for kind in materials_used:
-            indices, remap = np.unique(tile_faces[tile_kinds == kind], return_inverse=True)
+            indices, remap = np.unique(faces[face_kinds == kind], return_inverse=True)
             first_vertex, first_triangle = len(v), len(t)
-            for coords in land[indices]:
+            for coords in vertices[indices]:
                 ET.SubElement(v, "v", p=vector(game_position(coords)))
             for face in remap.reshape(-1, 3) + first_vertex:
                 ET.SubElement(t, "t", vi=" ".join(map(str, face)))
@@ -248,10 +261,22 @@ def write_collision(bpy, guides, destination):
         ET.SubElement(scene_node, "Shape", name=name, shapeId=str(i), nodeId=str(i + 1), static="true",
                       collisionFilterGroup="0x1", collisionFilterMask="0x1c", castsShadows="false",
                       receiveShadows="false", materialIds=",".join(map(str, materials_used)))
+
+    surfaces = [("ground", land, triangles, kinds, centres)]
+    if conformed:
+        road_kinds = np.full(len(road_triangles), 2, dtype=np.int8)
+        surfaces.append(("road", road, road_triangles, road_kinds, road_centres))
+    for name, vertices, faces, face_kinds, face_centres in surfaces:
+        tiles = np.floor(face_centres[:, :2] / 150).astype(int)
+        for tile in np.unique(tiles, axis=0):
+            select = (tiles == tile).all(axis=1)
+            write_tile(f"{name}_{tile[0]}_{tile[1]}", vertices, faces[select], face_kinds[select])
     destination.parent.mkdir(parents=True, exist_ok=True)
     write_xml(root, destination)
     guides["bounds"] = [land.min(axis=0).tolist(), land.max(axis=0).tolist()]
-    print(f"Validated road clearance ({min(gaps):.3f}–{max(gaps):.3f} m), {len(guides['grids'])} grid slots and "
+    if conformed:
+        guides["road_collision_tiles"] = sum(shape.get("name").startswith("road_") for shape in scene_node)
+    print(f"{surface_report}, {len(guides['grids'])} grid slots and "
           f"{len(guides['pits'])} pit stalls. Built {len(scene_node)} collision tiles.", flush=True)
 
 
@@ -451,6 +476,13 @@ def verify_package(mod, game, guides):
         expected = 3 if name.endswith("spline") else len(guides[name])
         if len(layout.find(f"TransformGroup[@name='{name}']")) != expected:
             raise ValueError(f"Unexpected converted gameplay node count in {name!r}.")
+    if "road_collision_tiles" in guides:
+        collision = xml_root(master.parent / GROUND)
+        asphalt = collision.find("Materials/Material[@name='road_csm']")
+        road_tiles = [tile for tile in collision.findall("Scene//Shape") if tile.get("name", "").startswith("road_")]
+        if (asphalt is None or len(road_tiles) != guides["road_collision_tiles"]
+                or any(tile.get("materialIds") != asphalt.get("materialId") for tile in road_tiles)):
+            raise ValueError("The converted road collision must use road_csm on every road tile.")
     for path in mod.rglob("*.i3d"):
         data = xml_root(path)
         for entry in data.findall("Files/File"):
