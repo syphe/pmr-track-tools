@@ -17,6 +17,8 @@ import numpy as np
 
 TRACK_GUIDE_LIFT = 0.95
 LIDAR_SAMPLER = "Sample LiDAR Road Heights"
+PIT_CONFORM = "Conform Pit to Track"
+TERRAIN_ROADS = "pmr_terrain_roads"
 BLENDER_GUIDES = "pmr_blender_guides"
 PATH_NAMES = ("centre_spline", "left_spline", "right_spline")
 TIMING_NAMES = ("start_finish", "sector_1", "sector_2")
@@ -230,11 +232,12 @@ def node_modifiers(obj, group_name):
             and m.node_group.name.partition(".")[0] == group_name]
 
 
-def modifier_input(modifier, name):
+def modifier_input(modifier, name, *, required=True):
     for item in modifier.node_group.interface.items_tree:
         if item.item_type == "SOCKET" and item.in_out == "INPUT" and item.name.lower() == name.lower():
             return item.identifier
-    raise ValueError(f"{modifier.name} needs the {name!r} input.")
+    if required:
+        raise ValueError(f"{modifier.name} needs the {name!r} input.")
 
 
 def new_lidar_sampler():
@@ -315,13 +318,7 @@ def new_lidar_sampler():
     return group
 
 
-def setup_lidar_profile(scene, road, terrain):
-    source = scene.collection.children.get("terrain_source")
-    meshes = [obj for obj in source.objects if obj.type == "MESH" and obj != terrain] if source else []
-    if len(meshes) != 1:
-        raise ValueError("LiDAR setup needs one original survey mesh in terrain_source.")
-    survey, = meshes
-
+def setup_lidar_road(road, survey, *, preserve_smoothing=False):
     subdivide = node_modifiers(road, "SUBD_CURVE")
     surface = node_modifiers(road, "ROAD_SIMPLE")
     if len(subdivide) != 1 or len(surface) != 1:
@@ -331,17 +328,11 @@ def setup_lidar_profile(scene, road, terrain):
     profile_index = road.modifiers.find(profile.name)
     if road.modifiers.find(subdivision.name) >= profile_index:
         raise ValueError("Put SUBD_CURVE before ROAD_SIMPLE on the road.")
-    if any(m.type == "SHRINKWRAP" and (m.show_viewport or m.show_render) for m in road.modifiers):
-        raise ValueError("Disable the road's Shrinkwrap modifier before setting up LiDAR sampling.")
+    for modifier in road.modifiers:
+        if modifier.type == "SHRINKWRAP" and (modifier.show_viewport or modifier.show_render):
+            raise ValueError(f"Disable {road.name}'s Shrinkwrap modifier before setting up LiDAR sampling.")
     smoothing = modifier_input(profile, "Z smooth curve")
     target = modifier_input(profile, "shrinkwrap target")
-
-    conform = terrain.modifiers.get("Conform Terrain to Road")
-    if conform is None or conform.type != "NODES" or conform.node_group is None:
-        raise ValueError("LiDAR setup needs the terrain's Conform Terrain to Road modifier.")
-    boolean = conform.node_group.nodes.get("Mesh Boolean")
-    if boolean is None or boolean.bl_idname != "GeometryNodeMeshBoolean":
-        raise ValueError("Conform Terrain to Road needs its Mesh Boolean node for the road cutout.")
 
     samplers = node_modifiers(road, LIDAR_SAMPLER)
     if len(samplers) > 1:
@@ -350,8 +341,9 @@ def setup_lidar_profile(scene, road, terrain):
         sampler, = samplers
     else:
         sampler = road.modifiers.new(LIDAR_SAMPLER, "NODES")
-        sampler.node_group = new_lidar_sampler()
-        profile[smoothing] = 6
+        sampler.node_group = bpy.data.node_groups.get(LIDAR_SAMPLER) or new_lidar_sampler()
+        if not preserve_smoothing or not profile.get(smoothing, 0):
+            profile[smoothing] = 6
     spacing = modifier_input(sampler, "Sample Spacing")
     sampler[modifier_input(sampler, "LiDAR Surface")] = survey
     sampler.show_viewport = sampler.show_render = True
@@ -361,14 +353,131 @@ def setup_lidar_profile(scene, road, terrain):
     if sampler_index != destination:
         road.modifiers.move(sampler_index, destination)
 
-    if boolean.solver != "EXACT":
+    road.update_tag()
+    print(f"Configured {road.name} LiDAR sampling at {sampler[spacing]:g} m with {profile[smoothing]} smoothing passes.")
+    return profile
+
+
+def setup_pit_merge(pit, profile, road, conform):
+    # Each surface samples the original survey. The pit can then meet the
+    # evaluated GP edge before the terrain is cut around both surfaces.
+    merge = pit.modifiers.get(PIT_CONFORM)
+    if merge is None:
+        merge = pit.modifiers.new(PIT_CONFORM, "NODES")
+    if merge.type != "NODES":
+        raise ValueError(f"{pit.name} needs a Geometry Nodes modifier for {PIT_CONFORM}.")
+    merge.node_group = conform.node_group
+    settings = {"mode": 0, "road object": road, "road collection": None,
+                "flatten min": 0.25, "flatten max": 2.0}
+    for name, value in settings.items():
+        merge[modifier_input(merge, name)] = value
+    merge.show_viewport = merge.show_render = True
+    index = pit.modifiers.find(merge.name)
+    surface = pit.modifiers.find(profile.name)
+    destination = surface if index < surface else surface + 1
+    if index != destination:
+        pit.modifiers.move(index, destination)
+
+    # Reuse the library's UV and vertex-colour preparation and keep the
+    # material selected in ROAD_SIMPLE.
+    channels = bpy.data.node_groups.get("PMR Terrain Mesh Attributes")
+    if channels is not None and not any(
+        modifier.type == "NODES" and modifier.node_group and (
+            modifier.node_group == channels or
+            any(node.type == "GROUP" and node.node_tree == channels for node in modifier.node_group.nodes)
+        )
+        for modifier in pit.modifiers
+    ):
+        attributes = pit.modifiers.new("Prepare PMR Surface Attributes", "NODES")
+        attributes.node_group = channels
+    pit.update_tag()
+
+
+def setup_lidar_profile(scene, road, terrain, pit=None):
+    source = scene.collection.children.get("terrain_source")
+    meshes = [obj for obj in source.objects if obj.type == "MESH" and obj != terrain] if source else []
+    if len(meshes) != 1:
+        raise ValueError("LiDAR setup needs one original survey mesh in terrain_source.")
+    survey, = meshes
+
+    conform = terrain.modifiers.get("Conform Terrain to Road")
+    if conform is None or conform.type != "NODES" or conform.node_group is None:
+        raise ValueError("LiDAR setup needs the terrain's Conform Terrain to Road modifier.")
+    boolean = conform.node_group.nodes.get("Mesh Boolean")
+    if boolean is None or boolean.bl_idname != "GeometryNodeMeshBoolean":
+        raise ValueError("Conform Terrain to Road needs its Mesh Boolean node for the road cutout.")
+
+    setup_lidar_road(road, survey)
+    collection_input = modifier_input(conform, "road collection", required=pit is not None)
+    roads = conform.get(collection_input) if collection_input else None
+    managed = roads is not None and roads.get(TERRAIN_ROADS)
+    use_self_intersection = pit is not None
+    check_intersection = use_self_intersection or managed
+    remove_uvs_name = "Remove Road Cutter UVs"
+    needs_uv_removal = pit is not None and conform.node_group.nodes.get(remove_uvs_name) is None
+    if boolean.solver != "EXACT" or (
+        check_intersection and boolean.inputs["Self Intersection"].default_value != use_self_intersection
+    ) or needs_uv_removal:
         if conform.node_group.users > 1:
             conform.node_group = conform.node_group.copy()
             boolean = conform.node_group.nodes[boolean.name]
         boolean.solver = "EXACT"
+        if check_intersection:
+            boolean.inputs["Self Intersection"].default_value = use_self_intersection
+        if needs_uv_removal:
+            group = conform.node_group
+            cutter = boolean.inputs["Mesh 2"]
+            if len(cutter.links) != 1:
+                raise ValueError("Connect the road cutter to Mesh 2 in Conform Terrain to Road.")
+            output = cutter.links[0].from_socket
+            group.links.remove(cutter.links[0])
+            remove_uvs = group.nodes.new("GeometryNodeRemoveAttribute")
+            remove_uvs.name = remove_uvs.label = remove_uvs_name
+            remove_uvs.location = boolean.location + Vector((-190, -200))
+            remove_uvs.pattern_mode = "WILDCARD"
+            remove_uvs.inputs["Name"].default_value = "UVMap*"
+            group.links.new(output, remove_uvs.inputs["Geometry"])
+            group.links.new(remove_uvs.outputs["Geometry"], cutter)
+    if pit is not None:
+        for modifier in pit.modifiers:
+            if modifier.type == "SHRINKWRAP":
+                modifier.show_viewport = modifier.show_render = False
+        for modifier in node_modifiers(pit, "SNAP_TO"):
+            modifier.show_viewport = modifier.show_render = False
+        profile = setup_lidar_road(pit, survey, preserve_smoothing=True)
+        setup_pit_merge(pit, profile, road, conform)
+        if not managed:
+            roads = bpy.data.collections.new("PMR Terrain Roads")
+            roads[TERRAIN_ROADS] = True
+        for obj in list(roads.objects):
+            if obj not in (road, pit):
+                roads.objects.unlink(obj)
+        for obj in (road, pit):
+            if roads.objects.get(obj.name) is None:
+                roads.objects.link(obj)
+        conform[collection_input] = roads
+        conform[modifier_input(conform, "road object")] = None
+        conform[modifier_input(conform, "mode")] = 1
+        conform.show_viewport = conform.show_render = True
+        print(f"Configured {pit.name} to meet the GP road and included both in the terrain cutout.")
+    elif managed:
+        conform[collection_input] = None
+        conform[modifier_input(conform, "road object")] = road
+        conform[modifier_input(conform, "mode")] = 0
     terrain.update_tag()
-    road.update_tag()
-    print(f"Configured LiDAR road sampling at {sampler[spacing]:g} m with {profile[smoothing]} smoothing passes.")
+
+
+def setup_terrain_drape(road, terrain, *, configure):
+    drape = next((modifier for modifier in road.modifiers if modifier.type == "SHRINKWRAP"), None)
+    if configure or drape is None or drape.target is None:
+        if drape is None:
+            drape = road.modifiers.new("Terrain drape", "SHRINKWRAP")
+        drape.target = terrain
+        drape.wrap_method = "PROJECT"
+        drape.wrap_mode = "ABOVE_SURFACE"
+        drape.use_project_x = drape.use_project_y = False
+        drape.use_project_z = drape.use_positive_direction = drape.use_negative_direction = True
+        drape.offset = 0.05
 
 
 def set_road_width(road, args):
@@ -676,6 +785,15 @@ def main(*, survey=None, pit_cache=None):
         parser.error("Put one road curve or mesh in the scene's track collection.")
     terrain, = terrain_group.objects
     road, = track_group.objects
+    pit = None
+    pit_collection = scene.collection.children.get("pit")
+    if pit_collection and pit_collection.objects:
+        if len(pit_collection.objects) != 1:
+            parser.error("Put one open Track Tools road curve in the pit collection.")
+        pit, = pit_collection.objects
+        if (pit == road or pit.type != "CURVE" or len(pit.data.splines) != 1
+                or pit.data.splines[0].use_cyclic_u):
+            parser.error("Put one separate open Track Tools road curve in the pit collection.")
     root = scene.collection.children.get("pmr_gameplay")
     if args.guides_from is not None:
         if not args.refresh or (root is not None and not args.seed_missing):
@@ -699,29 +817,31 @@ def main(*, survey=None, pit_cache=None):
     if args.setup_lidar:
         if not conformed:
             parser.error("--setup-lidar needs a conformed scene with terrain_source.")
-        setup_lidar_profile(scene, road, terrain)
+        setup_lidar_profile(scene, road, terrain, pit)
     set_road_width(road, args)
     if not conformed:
-        drape = next((modifier for modifier in road.modifiers if modifier.type == "SHRINKWRAP"), None)
-        if not (args.refresh or args.setup_only) or drape is None or drape.target is None:
-            if drape is None:
-                drape = road.modifiers.new("Terrain drape", "SHRINKWRAP")
-            drape.target = terrain
-            drape.wrap_method = "PROJECT"
-            drape.wrap_mode = "ABOVE_SURFACE"
-            drape.use_project_x = drape.use_project_y = False
-            drape.use_project_z = drape.use_positive_direction = drape.use_negative_direction = True
-            drape.offset = 0.05
+        for surface in (road, pit) if pit is not None else (road,):
+            setup_terrain_drape(surface, terrain, configure=not (args.refresh or args.setup_only))
     bpy.context.view_layer.update()
     depsgraph = bpy.context.evaluated_depsgraph_get()
     centre, left, right = road_edges(road, depsgraph)
     if args.setup_only:
         print(f"Checked {road.name}: {len(centre):,} road stations.")
+        if pit is not None:
+            evaluated = pit.evaluated_get(depsgraph)
+            try:
+                mesh = evaluated.to_mesh()
+                if mesh is None or not mesh.polygons:
+                    raise ValueError(f"{pit.name} needs a Track Tools modifier that generates the pit mesh.")
+                print(f"Checked {pit.name}: {len(mesh.polygons):,} pit surface faces.")
+            finally:
+                evaluated.to_mesh_clear()
         save_scene(source, destination, original)
         return
 
+    paved = (road, pit) if pit is not None else (road,)
     surfaces = [(obj.matrix_world.copy(), obj.matrix_world.inverted(), BVHTree.FromObject(obj, depsgraph))
-                for obj in ((road, terrain) if conformed else (terrain,))]
+                for obj in (*paved, terrain) if conformed or obj != road]
 
     def lift(xy, height=0):
         for to_world, to_local, surface in surfaces:

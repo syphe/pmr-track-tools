@@ -11,12 +11,11 @@ import bpy
 TRACKS = Path(__file__).resolve().parent
 sys.path.insert(0, str(TRACKS))
 from pmr_track_materials import (
-    DEFAULT_GAME, KERB_UV_PROPERTY, SHADER, SHADER_MAPPINGS, SURFACES, TEXTURE_SLOTS,
+    DEFAULT_GAME, KERB_UV_PROPERTY, SHADER, SHADER_MAPPINGS, SURFACES, TEST_TEXTURES, TEXTURE_SLOTS,
     game_kerbs, kerb_texture_files, test_kerbs,
 )
 from pmr_kerb_index import write_kerb_index
 
-DEFAULT_TEXTURES = TRACKS / "PMR1_Test_track" / "PMR1_Test_track" / "terrain" / "textures"
 DEFAULT_LIBRARY = TRACKS / "PMR Track Materials"
 CATALOG_NAMESPACE = UUID("c61dc814-2edc-4f8f-bfeb-dae4c601ab30")
 MATERIALS = "Surface Materials"
@@ -115,7 +114,21 @@ def build_material(surface, paths, metres, *, catalog=MATERIALS, note="", kerb_u
     tree.links.new(orh.outputs["Color"], channels.inputs["Color"])
     tree.links.new(channels.outputs["Green"], shader.inputs["Roughness"])
     normal_map = add_node(tree, "ShaderNodeNormalMap", "Surface normal", -170, -310)
-    tree.links.new(normal.outputs["Color"], normal_map.inputs["Color"])
+    normal_color = normal.outputs["Color"]
+    if kerb_uv and kerb_uv[3]:
+        split = add_node(tree, "ShaderNodeSeparateColor", "Texture tangent axes", -300, -590)
+        invert = add_node(tree, "ShaderNodeMath", "Texture V points against mesh U", -100, -660)
+        invert.operation = "SUBTRACT"
+        invert.inputs[0].default_value = 1
+        rotated = add_node(tree, "ShaderNodeCombineColor", "Mesh tangent axes", 120, -590)
+        tree.links.new(normal_color, split.inputs["Color"])
+        tree.links.new(split.outputs["Green"], invert.inputs[1])
+        tree.links.new(invert.outputs[0], rotated.inputs["Red"])
+        tree.links.new(split.outputs["Red"], rotated.inputs["Green"])
+        tree.links.new(split.outputs["Blue"], rotated.inputs["Blue"])
+        normal_color = rotated.outputs["Color"]
+        normal_map.location = (340, -310)
+    tree.links.new(normal_color, normal_map.inputs["Color"])
     tree.links.new(normal_map.outputs["Normal"], shader.inputs["Normal"])
     mark_asset(material, catalog, note or f"{surface} using PMR1 Test Track textures and the PMR terrain shader.", surface)
     return material, albedo.image
@@ -241,7 +254,7 @@ def set_previews(pixels, assets):
 
 def main(argv):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--textures", type=Path, default=DEFAULT_TEXTURES,
+    parser.add_argument("--textures", type=Path, default=TEST_TEXTURES,
                         help="Terrain texture folder from an extracted PMR1 Test Track")
     parser.add_argument("--game", type=Path, default=DEFAULT_GAME,
                         help="Project Motor Racing installation for additional kerb textures")
@@ -256,11 +269,15 @@ def main(argv):
     bpy.context.preferences.filepaths.save_version = 0
     export_channels = build_export_channels()
     for name, sources in SURFACES.items():
-        if name == "Kerb":
-            continue  # The legacy material is now named Kerb Flat in the browser.
         paths = tuple((test_textures / f"{stem}.dds").resolve(strict=True) for stem in sources[:3])
         material, albedo = build_material(name, paths, sources[3])
         modifier = build_modifier(name, material, export_channels)
+        if name == "Kerb":
+            # Preserve existing library links while showing Kerb Flat in the browser.
+            for data in (material, modifier):
+                data.asset_clear()
+                data.use_fake_user = True
+            continue
         set_previews(image_thumbnail(albedo), (material, modifier))
 
     catalogs = {MATERIALS, CURVES, KERB_MATERIALS, KERB_CURVES}

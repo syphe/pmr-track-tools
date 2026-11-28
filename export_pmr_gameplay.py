@@ -169,7 +169,14 @@ def write_collision(bpy, guides, destination):
     land, triangles = geometry("terrain")
     road, road_triangles = geometry("track")
     terrain = BVHTree.FromPolygons(land.tolist(), triangles.tolist(), all_triangles=True)
-    asphalt = BVHTree.FromPolygons(road.tolist(), road_triangles.tolist(), all_triangles=True)
+    main_road = BVHTree.FromPolygons(road.tolist(), road_triangles.tolist(), all_triangles=True)
+    asphalt = main_road
+    pit_collection = scene.collection.children.get("pit")
+    if pit_collection and pit_collection.objects:
+        pit_vertices, pit_triangles = geometry("pit")
+        road_triangles = np.concatenate((road_triangles, pit_triangles + len(road)))
+        road = np.concatenate((road, pit_vertices))
+        asphalt = BVHTree.FromPolygons(road.tolist(), road_triangles.tolist(), all_triangles=True)
     down = Vector((0, 0, -1))
     ray_height = float(max(land[:, 2].max(), road[:, 2].max()) + 100)
 
@@ -201,9 +208,9 @@ def write_collision(bpy, guides, destination):
             hit = road_hit if conformed and road_hit is not None else ray(terrain, location)
             if hit is None or abs(hit.z - location[2]) > 0.20:
                 raise ValueError(f"{group} slot {i} must sit on the collision surface.")
-            if group == "grids" and road_hit is None:
+            if group == "grids" and ray(main_road, location) is None:
                 raise ValueError(f"Grid slot {i} is outside the rendered road.")
-    missed = [p for p in guides["track"]["paths"][SIDES[0]] if ray(asphalt, p) is None]
+    missed = [p for p in guides["track"]["paths"][SIDES[0]] if ray(main_road, p) is None]
     if missed:
         raise ValueError(f"The track centre spline leaves the road at {len(missed)} sample points.")
 

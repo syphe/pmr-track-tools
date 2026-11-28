@@ -4,6 +4,7 @@ import argparse
 from contextlib import redirect_stdout
 import hashlib
 import io
+from math import floor
 import os
 from pathlib import Path
 import re
@@ -157,6 +158,51 @@ def material_images(material):
                 trees.append(node.node_tree)
 
 
+def bake_kerb_uvs(mesh):
+    from pmr_track_materials import KERB_UV_PROPERTY
+
+    mappings = {index: material[KERB_UV_PROPERTY] for index, material in enumerate(mesh.materials)
+                if material and KERB_UV_PROPERTY in material}
+    if not mappings:
+        return
+    layers = mesh.uv_layers
+    legacy = layers.get("UVMap")
+    primary = layers.get("UVMap00")
+    if primary is None and legacy is not None and len(layers) == 1:
+        legacy.name = "UVMap00"
+        primary = legacy
+    if primary is None:
+        raise ValueError(f"{mesh.name!r} needs Track Tools UVs. Enable UVs on the kerb modifier.")
+    new_layers = []
+    for name in ("UVMap01", "UVMap02"):
+        if name not in layers:
+            layers.new(name=name, do_init=False)
+            new_layers.append(name)
+    if "vertexcolor" not in mesh.color_attributes:
+        color = mesh.color_attributes.new(name="vertexcolor", type="BYTE_COLOR", domain="CORNER")
+        color.data.foreach_set("color", (0.0, 0.0, 0.0, 1.0) * len(mesh.loops))
+
+    primary_uv = layers["UVMap00"].uv
+    new_uvs = [layers[name].uv for name in new_layers]
+    for face in mesh.polygons:
+        mapping = mappings.get(face.material_index)
+        raw_uv = [tuple(primary_uv[corner].vector) for corner in face.loop_indices]
+        for uv in new_uvs:
+            write_bounded_face_uv(uv, face.loop_indices, raw_uv)
+        if mapping is not None:
+            length_scale, width_scale, width_offset, along_v = mapping
+            length_width = [(u * length_scale, v * width_scale + width_offset) for u, v in raw_uv]
+            coordinates = [(width, -length) for length, width in length_width] if along_v else length_width
+            write_bounded_face_uv(primary_uv, face.loop_indices, coordinates)
+
+
+def write_bounded_face_uv(layer, loops, coordinates):
+    # Shift complete faces by whole texture repeats before quantization.
+    du, dv = (floor((sum(axis) / len(coordinates) + 16) / 32) * 32 for axis in zip(*coordinates))
+    for corner, (u, v) in zip(loops, coordinates):
+        layer[corner].vector = (u - du, v - dv)
+
+
 def bake_track_meshes(bpy, objects, asset):
     view_layer = bpy.context.view_layer
     depsgraph = bpy.context.evaluated_depsgraph_get()
@@ -173,6 +219,7 @@ def bake_track_meshes(bpy, objects, asset):
             raise ValueError(f"Could not bake the evaluated track object {source.name!r}: {error}") from error
         if not mesh.polygons:
             raise ValueError(f"{source.name!r} has no mesh faces after its modifiers.")
+        bake_kerb_uvs(mesh)
         baked.append((source.name, mesh, evaluated.matrix_world.copy()))
 
     # The master scene's I3D reference loads just the first root node.
@@ -190,7 +237,7 @@ def bake_track_meshes(bpy, objects, asset):
     return objects
 
 
-def preflight(bpy, collection, names, *, track=False, asset="track_surface", game=None):
+def preflight(bpy, collection, names, *, track=False, asset="track_surface", game=None, kerb_signatures=None):
     scene = bpy.context.scene
     view_layer = bpy.context.view_layer
     kind = "Track" if track else "Terrain"
@@ -210,6 +257,13 @@ def preflight(bpy, collection, names, *, track=False, asset="track_surface", gam
             raise ValueError(f"No collection named {collection!r} in the active scene. Use --collection or --object. {available}")
         ignored_types = {"EMPTY", "CAMERA", "LIGHT"} if track else {"EMPTY"}
         objects = [obj for obj in source.all_objects if obj.type not in ignored_types]
+        if track and collection == "track":
+            pit = scene.collection.children.get("pit")
+            kerbs = next((item for item in scene.collection.children_recursive if item.name == "kerbs"), None)
+            for extra in (pit, kerbs):
+                if extra:
+                    objects.extend(obj for obj in extra.all_objects if obj.type not in ignored_types)
+            objects = list(dict.fromkeys(objects))
     if not objects:
         if track:
             raise ValueError(f"Collection {collection!r} contains no track objects.")
@@ -261,7 +315,8 @@ def preflight(bpy, collection, names, *, track=False, asset="track_surface", gam
                 material = slots[index].material
                 if track:
                     maps = [material.get(f"customTexture_{slot}") for slot in TEXTURE_SLOTS]
-                    surface = asset_surface(material.get("customShader"), material.get("customShaderVariation"), maps)
+                    surface = asset_surface(material.get("customShader"), material.get("customShaderVariation"),
+                                            maps, kerb_signatures)
                     mappings = material.get("customMappings")
                     if (not surface or not isinstance(mappings, str)
                             or mappings.replace("\\", "/").casefold() != SHADER_MAPPINGS.casefold()):
@@ -327,7 +382,7 @@ def prepare_images(bpy, images, folder):
             image.filepath_raw = str(source)
 
 
-def export_blender(bpy, args, objects, images):
+def export_blender(bpy, args, objects, images, kerb_signatures=None):
     import addon_utils
 
     addon_dir = args.exporter or Path(bpy.utils.user_resource("SCRIPTS")) / "addons/io_export_i3d"
@@ -407,10 +462,10 @@ def export_blender(bpy, args, objects, images):
     if shapes is None or shapes.get("externalShapesFile") != shape_file.name:
         raise ValueError("The converted terrain I3D does not reference its generated shapes file.")
     if args.track:
-        validate_exported_track(converted, objects)
+        validate_exported_track(converted, objects, kerb_signatures)
 
 
-def validate_exported_track(root, objects):
+def validate_exported_track(root, objects, kerb_signatures=None):
     from pmr_track_materials import TEXTURE_SLOTS, asset_surface
 
     scene = root.find("Scene")
@@ -425,7 +480,7 @@ def validate_exported_track(root, objects):
             if material is not None:
                 maps = {item.get("name"): files.get(item.get("fileId")) for item in material.findall("Custommap")}
                 if asset_surface(files.get(material.get("customShaderId")), material.get("customShaderVariation"),
-                                 [maps.get(slot) for slot in TEXTURE_SLOTS]):
+                                 [maps.get(slot) for slot in TEXTURE_SLOTS], kerb_signatures):
                     continue
             raise ValueError(f"The converted track shape {shape.get('name')!r} is missing a PMR asset pack material.")
 
@@ -484,11 +539,21 @@ def worker(argv):
     parser.add_argument("--exporter", type=Path)
     parser.add_argument("--game", type=Path)
     args = parser.parse_args(argv)
+    kerb_signatures = None
     if args.track:
         sys.path.insert(0, str(Path(__file__).resolve().parent))
-    objects, images = preflight(bpy, args.collection, args.object, track=args.track, asset=args.asset, game=args.game)
+        from pmr_track_materials import TEST_TEXTURES, game_kerbs, material_signature, test_kerbs
+
+        kerbs = test_kerbs(TEST_TEXTURES, require_files=False)
+        if args.game and (args.game / "data/tracks").is_dir():
+            installed, _ = game_kerbs(args.game)
+            kerbs.extend(installed)
+        kerb_signatures = {material_signature([str(path) for path in kerb.paths]):
+                           kerb.name for kerb in reversed(kerbs)}
+    objects, images = preflight(bpy, args.collection, args.object, track=args.track, asset=args.asset, game=args.game,
+                                kerb_signatures=kerb_signatures)
     if args.output:
-        export_blender(bpy, args, objects, images)
+        export_blender(bpy, args, objects, images, kerb_signatures)
 
 
 def run_blender(args, output=None):

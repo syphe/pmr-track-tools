@@ -21,7 +21,7 @@ python .\pmr_track.py install .\Ruapuna
 | --- | --- |
 | `export-terrain` | Exports the `terrain` collection to the editable I3D for review in GIANTS Editor. |
 | `export-track` | Bakes the `track` collection and exports the road to the same I3D. |
-| `setup-blender` | Prepares the road on the saved Blender scene. Ruapuna uses the configured LiDAR sampler and the Exact terrain cutout. |
+| `setup-blender` | Prepares the road and optional pit lane on the saved Blender scene. Ruapuna uses the LiDAR sampler and the Exact terrain cutout. |
 | `refresh-splines` | Creates or updates the GP centreline and edges from the evaluated road. It aligns the timing markers and prepares grid and pit guides. |
 | `build` | Exports both surfaces in staging, adds gameplay and collision, and writes a verified `build\PMR1_<track-id>.zip`. |
 | `install` | Copies the built ZIP into the Project Motor Racing `mods` folder, replacing the previous ZIP of the same name. |
@@ -71,7 +71,7 @@ blend = "Example_GP.blend"
 
 By default the scripts use Blender 4.5, its PMR GIANTS `io_export_i3d` add-on, the standard Steam game path, and the `My Games\ProjectMotorRacing\mods` folder under Documents. The build uses the current Python unless `build_python` points to an environment with Pillow and DDS compression support.
 
-Set `setup_lidar = true` above `[tools]` for a scene that already uses **Conform Terrain to Road** and has the original survey mesh in `terrain_source`. The first setup samples every 1 m and uses 6 smoothing passes. Later setups retain the spacing and smoothing saved in Blender.
+Set `setup_lidar = true` above `[tools]` for a scene that already uses **Conform Terrain to Road** and has the original survey mesh in `terrain_source`. The first setup samples every 1 m and defaults to 6 smoothing passes. Repeated setup retains the spacing and smoothing saved in Blender. If a pit lane is present, both roads sample the original survey, the pit pavement meets the GP edge at the merge, and the finished terrain is cut around both roads. The pit curve's control points stay in place.
 
 ### Blender collections
 
@@ -79,6 +79,8 @@ Set `setup_lidar = true` above `[tools]` for a scene that already uses **Conform
 | --- | --- |
 | `terrain` | Terrain to export. Blender setup expects one mesh. |
 | `track` | Track Tools road with a PMR material. Blender setup and spline refresh expect the road to evaluate to one closed quad strip. |
+| `pit` | Optional open Track Tools road curve for the physical pit lane. Setup fits it to the terrain and the default track surface export includes it. |
+| `kerbs` | Optional Track Tools kerb curves. The default track surface export includes these alongside the road. |
 | `pmr_gameplay/track_spline` | Closed Poly guide curves `track_centre_spline`, `track_left_spline`, and `track_right_spline`, plus `start_finish`, `sector_1`, and `sector_2` Empties in lap order. |
 | `pmr_gameplay/pit_spline` | Open Poly guide curves `pit_centre_spline`, `pit_left_spline`, and `pit_right_spline`, plus `pit_entry` and `pit_exit` Empties in driving order. |
 | `pmr_gameplay/grids` and `pmr_gameplay/pits` | Consecutively numbered `grid_01`, `grid_02`, … and `pit_01`, `pit_02`, … Empties. Point each Empty’s local **+X** forwards and use matching counts. |
@@ -101,7 +103,11 @@ $blender = 'C:\Program Files\Blender Foundation\Blender 4.5\blender.exe'
   --python .\build_pmr_material_library.py
 ```
 
-Add `PMR Track Materials` under **Edit → Preferences → File Paths → Asset Libraries**. In the Asset Browser, use **Drag onto Track Tools** to apply a PMR road, pit, gravel, grass, or kerb material and prepare the UV maps and vertex colour. The library references the source Test Track textures on disk. The builder also accepts `-- --output-dir <folder>` or `-- --textures <folder>`.
+Add `PMR Track Materials` under **Edit → Preferences → File Paths → Asset Libraries**. In the Asset Browser, use **Drag onto Track Tools** to apply a PMR material and prepare the UV maps and vertex colour. The builder references textures on disk and accepts `-- --output-dir <folder>`, `-- --textures <Test Track texture folder>`, and `-- --game <PMR installation>`.
+
+For a Track Tools racing kerb, enable **UVs** in the **RACING_KERB** modifier and select **PMR Kerb Low Blue** or **PMR Kerb Low Red** in its **Material** socket. You can also use the corresponding **Apply PMR** asset in **Drag onto Track Tools → Kerbs → Test Track**. The presets use the default Track Tools UV scale of **0.1, 0.2, 1** and zero rotation. Adjust the first UV scale value to change stripe spacing along the kerb. Low Red uses the shipped High Red paint on the same low-profile geometry as Low Blue.
+
+Open [Kerb Texture Index.html](PMR%20Track%20Materials/Kerb%20Texture%20Index.html) to search the Test Track and installed Steam kerb textures, preview the colour maps, and find their source paths. Materials in **Original UV Layout** use the game texture's atlas layout and need a mesh unwrapped for that layout.
 
 ## Survey-built Ruapuna workflow
 
