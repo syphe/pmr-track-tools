@@ -12,7 +12,10 @@ import xml.etree.ElementTree as ET
 import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from export_pmr_terrain import DEFAULT_GAME, MANAGED_LAYOUT, PROGRAM_FILES, definition_path, master_scene, write_xml, xml_root
+from export_pmr_terrain import (
+    DEFAULT_GAME, MANAGED_LAYOUT, PROGRAM_FILES, definition_path, enable_terrain_cutout, find_scene_collection,
+    master_scene, terrain_simple_modifiers, write_xml, xml_root,
+)
 from export_pmr_terrain import main as export_surface
 from pmr_i3d import find_directional_light, next_node_id
 from pmr_staging import staging_directory
@@ -29,6 +32,10 @@ GAME_LAYOUT = "Scene/TransformGroup[@name='game_data']/TransformGroup[@name='lay
 
 def game_position(point):
     return point[0], point[2], -point[1]
+
+
+def uses_conformed_terrain(scene):
+    return bool(scene.get(CONFORMED_TERRAIN)) or any(mod.show_viewport for mod in terrain_simple_modifiers(scene))
 
 
 def vector(values):
@@ -141,7 +148,7 @@ def write_collision(bpy, guides, destination):
     depsgraph = bpy.context.evaluated_depsgraph_get()
 
     def geometry(name):
-        group = scene.collection.children.get(name)
+        group = find_scene_collection(scene, name)
         if not group:
             raise ValueError(f"Missing {name!r} collection for ground collision.")
         vertices, triangles = [], []
@@ -171,7 +178,7 @@ def write_collision(bpy, guides, destination):
     terrain = BVHTree.FromPolygons(land.tolist(), triangles.tolist(), all_triangles=True)
     main_road = BVHTree.FromPolygons(road.tolist(), road_triangles.tolist(), all_triangles=True)
     asphalt = main_road
-    pit_collection = scene.collection.children.get("pit")
+    pit_collection = find_scene_collection(scene, "pit")
     if pit_collection and pit_collection.objects:
         pit_vertices, pit_triangles = geometry("pit")
         road_triangles = np.concatenate((road_triangles, pit_triangles + len(road)))
@@ -183,7 +190,7 @@ def write_collision(bpy, guides, destination):
     def ray(tree, xy):
         return tree.ray_cast(Vector((xy[0], xy[1], ray_height)), down)[0]
 
-    conformed = bool(scene.get(CONFORMED_TERRAIN))
+    conformed = uses_conformed_terrain(scene)
     road_centres = road[road_triangles].mean(axis=1)
     if conformed:
         for point in road_centres:
@@ -581,8 +588,8 @@ def main(argv):
             guides = json.loads(report.read_text(encoding="utf-8"))
             exporter = ["--blend", str(options["blend"]), "--mod", str(mod), "--blender", str(options["blender"]),
                         "--game", str(options["game"]), "--exporter", str(options["exporter"]), "--replace"]
-            export_surface(exporter)
-            export_surface([*exporter, "--track"])
+            export_surface(exporter, build_terrain_cutout=True)
+            export_surface([*exporter, "--track"], build_terrain_cutout=True)
             populate_scene(master, guides)
             build_metadata(mod, metadata, guides, name, identity)
             use_dds_textures(master.parent)
@@ -610,6 +617,7 @@ if __name__ == "__main__":
         import bpy
 
         report, collision = map(Path, sys.argv[sys.argv.index("--") + 2:])
+        enable_terrain_cutout(bpy.context)
         guides = read_guides(bpy.context.scene)
         write_collision(bpy, guides, collision)
         report.write_text(json.dumps(guides), encoding="utf-8")

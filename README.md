@@ -21,7 +21,7 @@ python .\pmr_track.py install .\Ruapuna
 | --- | --- |
 | `export-terrain` | Exports the `terrain` collection to the editable I3D for review in GIANTS Editor. |
 | `export-track` | Bakes the `track` collection and exports the road to the same I3D. |
-| `setup-blender` | Prepares the road and optional pit lane on the saved Blender scene. Ruapuna uses the LiDAR sampler and the Exact terrain cutout. |
+| `setup-blender` | Prepares the road and optional pit lane on the saved Blender scene. Ruapuna currently uses regular Shrinkwrap for iteration. |
 | `refresh-splines` | Creates or updates the GP centreline and edges from the evaluated road. It aligns the timing markers and prepares grid and pit guides. |
 | `build` | Exports both surfaces in staging, adds gameplay and collision, and writes a verified `build\PMR1_<track-id>.zip`. |
 | `install` | Copies the built ZIP into the Project Motor Racing `mods` folder, replacing the previous ZIP of the same name. |
@@ -73,6 +73,8 @@ By default the scripts use Blender 4.5, its PMR GIANTS `io_export_i3d` add-on, t
 
 Set `setup_lidar = true` above `[tools]` for a scene that already uses **Conform Terrain to Road** and has the original survey mesh in `terrain_source`. The first setup samples every 1 m and defaults to 6 smoothing passes. Repeated setup retains the spacing and smoothing saved in Blender. If a pit lane is present, both roads sample the original survey, the pit pavement meets the GP edge at the merge, and the finished terrain is cut around both roads. The pit curve's control points stay in place.
 
+For fast iteration, set `setup_lidar = false` and run `setup-blender`. The road and pit lane use regular **Shrinkwrap** on the original survey. Setup disables the legacy **Conform Terrain to Road** modifier. With uncut terrain, the build uses that terrain for ground collision.
+
 ### Blender collections
 
 | Collection | Contents |
@@ -84,6 +86,10 @@ Set `setup_lidar = true` above `[tools]` for a scene that already uses **Conform
 | `pmr_gameplay/track_spline` | Closed Poly guide curves `track_centre_spline`, `track_left_spline`, and `track_right_spline`, plus `start_finish`, `sector_1`, and `sector_2` Empties in lap order. |
 | `pmr_gameplay/pit_spline` | Open Poly guide curves `pit_centre_spline`, `pit_left_spline`, and `pit_right_spline`, plus `pit_entry` and `pit_exit` Empties in driving order. |
 | `pmr_gameplay/grids` and `pmr_gameplay/pits` | Consecutively numbered `grid_01`, `grid_02`, … and `pit_01`, `pit_02`, … Empties. Point each Empty’s local **+X** forwards and use matching counts. |
+
+The `track` and `pit` collections can sit at the scene root or inside another collection such as `roads`. Keep the two names so the build can identify the main circuit and pit lane. If `terrain_source` is present, road setup uses it as the Shrinkwrap target.
+
+You can disable Track Tools' `TERRAIN_SIMPLE` in both the viewport and render settings while editing. `build` enables the modifier in its background Blender sessions and uses the cutout for the terrain export and the road meshes for collision. Setup, spline refresh, and individual exports use the saved modifier settings.
 
 ### Initialize gameplay guides
 
@@ -108,6 +114,32 @@ Add `PMR Track Materials` under **Edit → Preferences → File Paths → Asset 
 For a Track Tools racing kerb, enable **UVs** in the **RACING_KERB** modifier and select **PMR Kerb Low Blue** or **PMR Kerb Low Red** in its **Material** socket. You can also use the corresponding **Apply PMR** asset in **Drag onto Track Tools → Kerbs → Test Track**. The presets use the default Track Tools UV scale of **0.1, 0.2, 1** and zero rotation. Adjust the first UV scale value to change stripe spacing along the kerb. Low Red uses the shipped High Red paint on the same low-profile geometry as Low Blue.
 
 Open [Kerb Texture Index.html](PMR%20Track%20Materials/Kerb%20Texture%20Index.html) to search the Test Track and installed Steam kerb textures, preview the colour maps, and find their source paths. Materials in **Original UV Layout** use the game texture's atlas layout and need a mesh unwrapped for that layout.
+
+### Paint road edges in Blender
+
+Use **PMR White Edge Line** in **Surface Materials → Road Markings** on a flat strip. Set its `UVMap` or `UVMap00` with U along the strip and V from 0 to 1 across it. An increase of 1 in U repeats the paint texture. For the old Ruapuna spacing, advance U by 1 every 3 m. The exporter crops the stock Ruapuna atlas to its white line and preserves the alpha-blended PMR overlay shader.
+
+Place the strips in a scene-level `markings` collection and give them a small clearance above the asphalt. `build` and `export-track` include the strips as visual overlays. Author each break or dash as a gap in the ribbon.
+
+### Lay out stock barriers in Blender
+
+In the **Barrier Placement** catalog, use **Append** to drag in independently editable copies of **PMR White Concrete Barrier Run** or **PMR Black Tyre Barrier Run**. In Edit Mode, move the curve points on the aerial and press **E** on an endpoint to extend the run. The wire outline shows the stock module's footprint, with joints spaced evenly between the two endpoints. Set **Ground** in **Stock Barrier Footprint** to project the outline onto the terrain.
+
+Keep these guides in the scene's `barriers` collection. `export-track` and `build` use the evaluated outline to place one reference to the installed PMR model per section and generate a static collision mesh for each run. The asset path is stored in `pmr_stock_i3d`. To inspect the collision in GIANTS Editor, open the editable master after `export-track` or the master inside the extracted build ZIP, then find the barrier collision reference in the layout's `csm` group.
+
+### Place marshal towers in Blender
+
+In the **Trackside Placement** catalog, use **Append** to drag **PMR Marshal Tower** into the scene. Put the base of the wire guide against the terrain and rotate it around Z to face the track. The guide shows the Northampton hut's footprint and height (about 2.63 × 2.30 × 3.07 m), and can be scaled per placement. Keep your guides together in a `marshal_posts` collection.
+
+Save the scene and run `build` or `export-track`. Each guide places the same stock Northampton marshal hut used in the previous Ruapuna build. The export bundles one copy of the hut with its three levels of detail and generates static collision at each placement.
+
+### Place stock buildings in Blender
+
+Under **Trackside Placement**, open **Paddock Buildings** for sheds, a workshop, a store hut, service and medical buildings, the Derby office, and the modular garage fit-out. **Spectator Structures** has an open grandstand, a camera platform, a gazebo, a hospitality pavilion, and a portable toilet. The thumbnails are Blender renders of the installed stock models with their base textures.
+
+Set the import method to **Append**, then drag in a guide and put its base at ground level. Move, rotate, or scale the guide as needed. Keep placements in a collection such as `buildings`. `build` and `export-track` place the stock models, sharing one model reference per building type. Enclosed buildings receive static box collision. Open structures retain the collision supplied with the stock model.
+
+The library builder uses the checked-in PNGs and `bounds.json` in `PMR Track Materials/Building Previews`. To regenerate the PNGs and measured bounds from the game, run `render_pmr_building_previews.py` with Blender in background mode and pass `-- --decoder <path-to-blender_i3d_importer>`. The decoder path is the folder containing `i3d_shapes_reader.py` from the importer source used to render the library. [Blender I3D Importer source](https://github.com/nadine-brinkmann/blender-i3d-importer/tree/c1526968b64be9a6e7de04f1c16e2d0a12ce9446/blender_i3d_importer)
 
 ## Survey-built Ruapuna workflow
 

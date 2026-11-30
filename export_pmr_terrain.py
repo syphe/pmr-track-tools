@@ -20,6 +20,35 @@ DEFAULT_GAME = Path(os.environ.get("ProgramFiles(x86)", "C:/Program Files (x86)"
 )
 MANAGED_LAYOUT = "Scene/TransformGroup[@name='track_root']/TransformGroup[@name='layouts']/TransformGroup[@name='default']"
 XSI = "http://www.w3.org/2001/XMLSchema-instance"
+BARRIER_COLLISION_SUFFIX = "_barriers_csm"
+MARSHAL_COLLISION_SUFFIX = "_marshal_posts_csm"
+BUILDING_COLLISION_SUFFIX = "_buildings_csm"
+
+
+def find_scene_collection(scene, name):
+    collection = scene.collection.children.get(name)
+    if collection is not None:
+        return collection
+    return next((item for item in scene.collection.children_recursive if item.name == name), None)
+
+
+def terrain_simple_modifiers(scene):
+    terrain = find_scene_collection(scene, "terrain")
+    if terrain is None:
+        return []
+    return [modifier for obj in terrain.all_objects if obj.visible_get() for modifier in obj.modifiers
+            if modifier.type == "NODES" and modifier.node_group is not None
+            and modifier.node_group.name.partition(".")[0] == "TERRAIN_SIMPLE"]
+
+
+def enable_terrain_cutout(context):
+    changed = [modifier for modifier in terrain_simple_modifiers(context.scene)
+               if not modifier.show_viewport or not modifier.show_render]
+    for modifier in changed:
+        modifier.show_viewport = modifier.show_render = True
+    if changed:
+        context.view_layer.update()
+        print("Enabled TERRAIN_SIMPLE for the build.", flush=True)
 
 
 def xml_root(path):
@@ -61,10 +90,11 @@ def terrain_group(root):
     return group
 
 
-def add_reference(root, relative_asset, asset):
+def add_reference(root, relative_asset, asset, group=None):
     from pmr_i3d import next_node_id
 
-    group = terrain_group(root)
+    if group is None:
+        group = terrain_group(root)
     files = root.find("Files")
     if files is None:
         files = ET.Element("Files")
@@ -80,13 +110,32 @@ def add_reference(root, relative_asset, asset):
 
     references = [node for node in group.findall("ReferenceNode") if node.get("referenceId") == file_id]
     if len(references) > 1:
-        raise ValueError(f"Master I3D has duplicate terrain references to {relative_asset}.")
+        raise ValueError(f"Master I3D has duplicate references to {relative_asset} in {group.get('name')!r}.")
     if references:
         return
     if any(node.get("name") == asset for node in group):
-        raise ValueError(f"The terrain group already contains a different node named {asset!r}.")
+        raise ValueError(f"The {group.get('name')} group already contains a different node named {asset!r}.")
     ET.SubElement(group, "ReferenceNode", name=asset, referenceId=file_id,
                   nodeId=next_node_id(root.find("Scene")))
+
+
+def update_collision_reference(root, relative_asset, bundle):
+    csm = root.find(f"{MANAGED_LAYOUT}/TransformGroup[@name='csm']")
+    if (bundle / relative_asset.name).is_file():
+        if csm is None:
+            raise ValueError(f"Master I3D needs a csm group under the default layout for {relative_asset.name}.")
+        add_reference(root, relative_asset.as_posix(), relative_asset.stem, csm)
+    elif csm is not None:
+        # A re-export without guides removes the companion asset with the old bundle.
+        files = root.find("Files")
+        for entry in root.findall("Files/File"):
+            if entry.get("filename", "").replace("\\", "/").casefold() != relative_asset.as_posix().casefold():
+                continue
+            file_id = entry.get("fileId")
+            for ref in csm.findall(f"ReferenceNode[@referenceId='{file_id}']"):
+                csm.remove(ref)
+            if root.find(f"Scene//ReferenceNode[@referenceId='{file_id}']") is None:
+                files.remove(entry)
 
 
 def publish(master, target, bundle, updated_master, replace):
@@ -102,6 +151,9 @@ def publish(master, target, bundle, updated_master, replace):
         root = xml_root(master)
         relative_asset = (target / f"{target.name}.i3d").relative_to(master.parent).as_posix()
         add_reference(root, relative_asset, target.name)
+        for suffix in (BARRIER_COLLISION_SUFFIX, MARSHAL_COLLISION_SUFFIX, BUILDING_COLLISION_SUFFIX):
+            collision = (target / f"{target.name}{suffix}.i3d").relative_to(master.parent)
+            update_collision_reference(root, collision, bundle)
         ensure_directional_light(root.find("Scene"), root.find(MANAGED_LAYOUT))
         write_xml(root, updated_master)
         # Keep the previous bundle outside the staging directory so it also
@@ -158,11 +210,15 @@ def material_images(material):
                 trees.append(node.node_tree)
 
 
-def bake_kerb_uvs(mesh):
-    from pmr_track_materials import KERB_UV_PROPERTY
+def bake_strip_uvs(mesh):
+    from pmr_track_materials import KERB_UV_PROPERTY, PAINT_UV_PROPERTY
 
-    mappings = {index: material[KERB_UV_PROPERTY] for index, material in enumerate(mesh.materials)
-                if material and KERB_UV_PROPERTY in material}
+    mappings = {}
+    for index, material in enumerate(mesh.materials):
+        if material:
+            mapping = material.get(PAINT_UV_PROPERTY, material.get(KERB_UV_PROPERTY))
+            if mapping is not None:
+                mappings[index] = mapping
     if not mappings:
         return
     layers = mesh.uv_layers
@@ -172,7 +228,7 @@ def bake_kerb_uvs(mesh):
         legacy.name = "UVMap00"
         primary = legacy
     if primary is None:
-        raise ValueError(f"{mesh.name!r} needs Track Tools UVs. Enable UVs on the kerb modifier.")
+        raise ValueError(f"{mesh.name!r} needs strip UVs in UVMap or UVMap00.")
     new_layers = []
     for name in ("UVMap01", "UVMap02"):
         if name not in layers:
@@ -204,6 +260,8 @@ def write_bounded_face_uv(layer, loops, coordinates):
 
 
 def bake_track_meshes(bpy, objects, asset):
+    from pmr_track_materials import PAINT_UV_PROPERTY
+
     view_layer = bpy.context.view_layer
     depsgraph = bpy.context.evaluated_depsgraph_get()
     baked = []
@@ -219,7 +277,7 @@ def bake_track_meshes(bpy, objects, asset):
             raise ValueError(f"Could not bake the evaluated track object {source.name!r}: {error}") from error
         if not mesh.polygons:
             raise ValueError(f"{source.name!r} has no mesh faces after its modifiers.")
-        bake_kerb_uvs(mesh)
+        bake_strip_uvs(mesh)
         baked.append((source.name, mesh, evaluated.matrix_world.copy()))
 
     # The master scene's I3D reference loads just the first root node.
@@ -232,12 +290,19 @@ def bake_track_meshes(bpy, objects, asset):
         scene.objects.link(obj)
         obj.parent = group
         obj.matrix_world = matrix
+        used_materials = [mesh.materials[index] if index < len(mesh.materials) else None
+                          for index in {face.material_index for face in mesh.polygons}]
+        if all(mat and PAINT_UV_PROPERTY in mat for mat in used_materials):
+            obj["I3D_castsShadows"] = False
         objects.append(obj)
     view_layer.update()
     return objects
 
 
 def preflight(bpy, collection, names, *, track=False, asset="track_surface", game=None, kerb_signatures=None):
+    from pmr_marshal_posts import MARSHAL_GUIDE
+    from pmr_stock_buildings import BUILDING_GUIDE
+
     scene = bpy.context.scene
     view_layer = bpy.context.view_layer
     kind = "Track" if track else "Terrain"
@@ -249,7 +314,7 @@ def preflight(bpy, collection, names, *, track=False, asset="track_surface", gam
             raise ValueError(f"Object names must match exactly. Missing: {', '.join(map(repr, missing))}. {available}")
         objects = [scene.objects[name] for name in dict.fromkeys(names)]
     else:
-        source = next((item for item in scene.collection.children_recursive if item.name == collection), None)
+        source = find_scene_collection(scene, collection)
         if source is None:
             if track:
                 collections = ", ".join(repr(item.name) for item in scene.collection.children_recursive) or "none"
@@ -258,18 +323,20 @@ def preflight(bpy, collection, names, *, track=False, asset="track_surface", gam
         ignored_types = {"EMPTY", "CAMERA", "LIGHT"} if track else {"EMPTY"}
         objects = [obj for obj in source.all_objects if obj.type not in ignored_types]
         if track and collection == "track":
-            pit = scene.collection.children.get("pit")
+            pit = find_scene_collection(scene, "pit")
             kerbs = next((item for item in scene.collection.children_recursive if item.name == "kerbs"), None)
-            for extra in (pit, kerbs):
+            markings = scene.collection.children.get("markings")
+            for extra in (pit, kerbs, markings):
                 if extra:
                     objects.extend(obj for obj in extra.all_objects if obj.type not in ignored_types)
             objects = list(dict.fromkeys(objects))
+    objects = [obj for obj in objects if not obj.get(MARSHAL_GUIDE) and not obj.get(BUILDING_GUIDE)]
     if not objects:
         if track:
             raise ValueError(f"Collection {collection!r} contains no track objects.")
         raise ValueError(f"Collection {collection!r} contains no terrain meshes. {available}")
     if track:
-        from pmr_track_materials import SHADER, SHADER_MAPPINGS, TEXTURE_SLOTS, asset_surface
+        from pmr_track_materials import PAINT_MAPPINGS, PAINT_NAME, SHADER, SHADER_MAPPINGS, TEXTURE_SLOTS, asset_surface
 
         if game is None or any(not (game / path.removeprefix("$")).is_file()
                                for path in (SHADER, SHADER_MAPPINGS)):
@@ -318,8 +385,9 @@ def preflight(bpy, collection, names, *, track=False, asset="track_surface", gam
                     surface = asset_surface(material.get("customShader"), material.get("customShaderVariation"),
                                             maps, kerb_signatures)
                     mappings = material.get("customMappings")
+                    expected_mappings = PAINT_MAPPINGS if surface == PAINT_NAME else SHADER_MAPPINGS
                     if (not surface or not isinstance(mappings, str)
-                            or mappings.replace("\\", "/").casefold() != SHADER_MAPPINGS.casefold()):
+                            or mappings.replace("\\", "/").casefold() != expected_mappings.casefold()):
                         errors.append(f"{obj.name!r} uses {material.name!r} on faces in slot {index + 1}. "
                                       "Assign a material from PMR Track Materials to the evaluated surface.")
                     else:
@@ -382,8 +450,16 @@ def prepare_images(bpy, images, folder):
             image.filepath_raw = str(source)
 
 
-def export_blender(bpy, args, objects, images, kerb_signatures=None):
+def export_blender(bpy, args, objects, images, kerb_signatures=None, barrier_runs=(), marshal_posts=(), buildings=()):
     import addon_utils
+    from pmr_marshal_posts import (
+        HUT_ASSET, HUT_NAME, add_marshal_references, marshal_collision_scene, validate_marshal_collision,
+        validate_marshal_references, write_stock_hut_source,
+    )
+    from pmr_stock_buildings import (
+        add_building_references, building_collision_scene, validate_building_collision, validate_building_references,
+        write_named_source,
+    )
 
     addon_dir = args.exporter or Path(bpy.utils.user_resource("SCRIPTS")) / "addons/io_export_i3d"
     if not (addon_dir / "__init__.py").is_file():
@@ -447,26 +523,88 @@ def export_blender(bpy, args, objects, images, kerb_signatures=None):
         raise ValueError("The PMR GIANTS exporter failed. See Blender's export log above.")
     package_assets(args.output, args.game, objects)
     converter = addon_dir / "util/i3dConverter.exe"
-    command = [str(converter), "-in", str(args.output), "-out", str(args.output)]
-    if args.game:
-        command.extend(["-gamePath", args.game.as_posix() + "/"])
+    if marshal_posts:
+        source_dir = args.output.parent.parent / "marshal-source"
+        source_dir.mkdir()
+        hut_path = args.output.parent / HUT_ASSET
+        hut_path.parent.mkdir()
+        source = source_dir / hut_path.name
+        write_stock_hut_source(args.game, source)
+        hut = convert_asset(hut_path, converter, args.game, source=source)
+        lods = hut.findall(f"Scene/TransformGroup[@name='{HUT_NAME}']/Shape")
+        if len({lod.get("shapeId") for lod in lods}) != 3 or len(lods) != 3:
+            raise ValueError("The converted Northampton marshal hut lost its three stock LODs.")
+    for building in dict.fromkeys(item.asset for item in buildings if item.asset.node):
+        target = args.output.parent / building.reference
+        target.parent.mkdir(exist_ok=True)
+        source_dir = args.output.parent.parent / f"src-{building.key}"
+        source_dir.mkdir()
+        source = source_dir / target.name
+        write_named_source(args.game, building, source)
+        model = convert_asset(target, converter, args.game, source=source)
+        if model.find("Scene//Shape") is None:
+            raise ValueError(f"The converted {building.name} lost its geometry.")
+    if barrier_runs or marshal_posts or buildings:
+        root = xml_root(args.output)
+        if marshal_posts:
+            add_marshal_references(root, marshal_posts)
+        if buildings:
+            add_building_references(root, buildings)
+        if barrier_runs:
+            from pmr_stock_barriers import add_barrier_references
+
+            add_barrier_references(root, barrier_runs)
+        write_xml(root, args.output)
+    converted = convert_asset(args.output, converter, args.game)
+    if args.track:
+        validate_exported_track(converted, objects, kerb_signatures)
+    if barrier_runs:
+        from pmr_stock_barriers import (
+            barrier_collision_scene, validate_barrier_collision, validate_barrier_references,
+        )
+
+        validate_barrier_references(converted, barrier_runs)
+        collision = args.output.with_name(f"{args.output.stem}{BARRIER_COLLISION_SUFFIX}.i3d")
+        write_xml(barrier_collision_scene(collision.stem, barrier_runs), collision)
+        validate_barrier_collision(convert_asset(collision, converter, args.game), barrier_runs)
+        print(f"Exported {sum(len(run.joints) - 1 for run in barrier_runs)} stock barrier modules "
+              f"with static collision across {len(barrier_runs)} run(s).", flush=True)
+    if marshal_posts:
+        validate_marshal_references(converted, marshal_posts)
+        collision = args.output.with_name(f"{args.output.stem}{MARSHAL_COLLISION_SUFFIX}.i3d")
+        write_xml(marshal_collision_scene(collision.stem, marshal_posts), collision)
+        validate_marshal_collision(convert_asset(collision, converter, args.game), marshal_posts)
+        print(f"Exported {len(marshal_posts)} Northampton marshal post(s) with static collision.", flush=True)
+    if buildings:
+        validate_building_references(converted, buildings)
+        solid = [item for item in buildings if item.collider]
+        if solid:
+            collision = args.output.with_name(f"{args.output.stem}{BUILDING_COLLISION_SUFFIX}.i3d")
+            write_xml(building_collision_scene(collision.stem, solid), collision)
+            validate_building_collision(convert_asset(collision, converter, args.game), solid)
+        print(f"Exported {len(buildings)} stock building placement(s), with {len(solid)} solid colliders.", flush=True)
+
+
+def convert_asset(path, converter, game, *, source=None):
+    command = [str(converter), "-in", str(source or path), "-out", str(path)]
+    if game:
+        command.extend(["-gamePath", game.as_posix() + "/"])
     conversion = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                 encoding="utf-8", errors="replace")
     print("\n".join(dict.fromkeys(conversion.stdout.splitlines())), flush=True)
-    shape_file = args.output.with_suffix(".i3d.shapes")
+    shape_file = path.with_suffix(".i3d.shapes")
     if (conversion.returncode or re.search(r"^\s*error\b", conversion.stdout, re.I | re.M)
             or not shape_file.is_file() or not shape_file.stat().st_size):
-        raise ValueError("GIANTS i3dConverter failed to create terrain shapes. See the converter output above.")
-    converted = xml_root(args.output)
+        raise ValueError(f"GIANTS i3dConverter failed to create shapes for {path.name}. See the output above.")
+    converted = xml_root(path)
     shapes = converted.find("Shapes")
     if shapes is None or shapes.get("externalShapesFile") != shape_file.name:
-        raise ValueError("The converted terrain I3D does not reference its generated shapes file.")
-    if args.track:
-        validate_exported_track(converted, objects, kerb_signatures)
+        raise ValueError(f"The converted {path.name} does not reference its generated shapes file.")
+    return converted
 
 
 def validate_exported_track(root, objects, kerb_signatures=None):
-    from pmr_track_materials import TEXTURE_SLOTS, asset_surface
+    from pmr_track_materials import PAINT_NAME, TEXTURE_SLOTS, asset_surface
 
     scene = root.find("Scene")
     shapes = scene.findall(".//Shape")
@@ -479,8 +617,11 @@ def validate_exported_track(root, objects, kerb_signatures=None):
             material = materials.get(material_id)
             if material is not None:
                 maps = {item.get("name"): files.get(item.get("fileId")) for item in material.findall("Custommap")}
-                if asset_surface(files.get(material.get("customShaderId")), material.get("customShaderVariation"),
-                                 [maps.get(slot) for slot in TEXTURE_SLOTS], kerb_signatures):
+                surface = asset_surface(files.get(material.get("customShaderId")), material.get("customShaderVariation"),
+                                        [maps.get(slot) for slot in TEXTURE_SLOTS], kerb_signatures)
+                if surface == PAINT_NAME and material.get("alphaBlending") != "true":
+                    raise ValueError(f"The converted paint material on {shape.get('name')!r} lost alpha blending.")
+                if surface:
                     continue
             raise ValueError(f"The converted track shape {shape.get('name')!r} is missing a PMR asset pack material.")
 
@@ -530,18 +671,27 @@ def package_assets(output, game, objects):
 def worker(argv):
     import bpy
 
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
     parser = argparse.ArgumentParser()
     parser.add_argument("--collection", required=True)
     parser.add_argument("--object", action="append", default=[])
     parser.add_argument("--track", action="store_true")
+    parser.add_argument("--enable-terrain-cutout", action="store_true")
     parser.add_argument("--asset", default="track_surface")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--exporter", type=Path)
     parser.add_argument("--game", type=Path)
     args = parser.parse_args(argv)
+    if args.enable_terrain_cutout:
+        enable_terrain_cutout(bpy.context)
     kerb_signatures = None
+    barrier_runs = ()
+    marshal_posts = ()
+    buildings = ()
     if args.track:
-        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from pmr_marshal_posts import read_marshal_posts
+        from pmr_stock_barriers import read_barrier_runs
+        from pmr_stock_buildings import read_buildings
         from pmr_track_materials import TEST_TEXTURES, game_kerbs, material_signature, test_kerbs
 
         kerbs = test_kerbs(TEST_TEXTURES, require_files=False)
@@ -550,10 +700,14 @@ def worker(argv):
             kerbs.extend(installed)
         kerb_signatures = {material_signature([str(path) for path in kerb.paths]):
                            kerb.name for kerb in reversed(kerbs)}
+        if args.collection == "track":
+            barrier_runs = read_barrier_runs(bpy, args.game)
+            marshal_posts = read_marshal_posts(bpy, args.game)
+            buildings = read_buildings(bpy, args.game)
     objects, images = preflight(bpy, args.collection, args.object, track=args.track, asset=args.asset, game=args.game,
                                 kerb_signatures=kerb_signatures)
     if args.output:
-        export_blender(bpy, args, objects, images, kerb_signatures)
+        export_blender(bpy, args, objects, images, kerb_signatures, barrier_runs, marshal_posts, buildings)
 
 
 def run_blender(args, output=None):
@@ -563,6 +717,8 @@ def run_blender(args, output=None):
                "--collection", args.collection, "--asset", args.asset]
     if args.track:
         command.append("--track")
+    if args.enable_terrain_cutout:
+        command.append("--enable-terrain-cutout")
     for name in args.object or []:
         command.extend(["--object", name])
     for option, value in (("--output", output), ("--exporter", args.exporter), ("--game", args.game)):
@@ -573,7 +729,7 @@ def run_blender(args, output=None):
         raise ValueError(f"Blender exited with code {result.returncode}. See the export diagnostics above.")
 
 
-def main(argv=None):
+def main(argv=None, *, build_terrain_cutout=False):
     from pmr_staging import staging_directory
 
     parser = argparse.ArgumentParser(description=__doc__)
@@ -592,6 +748,7 @@ def main(argv=None):
     parser.add_argument("--validate-only", action="store_true", help="Check the Blender selection without writing any files")
     parser.add_argument("--replace", action="store_true", help="Replace a previous export with this asset name")
     args = parser.parse_args(argv)
+    args.enable_terrain_cutout = build_terrain_cutout
     kind = "track" if args.track else "terrain"
     if args.track and args.object:
         parser.error("--track requires a collection. Use --collection to override the default name 'track'.")

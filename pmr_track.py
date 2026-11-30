@@ -113,8 +113,8 @@ def run_command(command, project):
             lidar = config.get("setup_lidar", False)
             if not isinstance(lidar, bool):
                 raise ValueError("Set setup_lidar to true or false in track.toml.")
-            if lidar:
-                flags.append("--setup-lidar")
+            if "setup_lidar" in config:
+                flags.append("--setup-lidar" if lidar else "--setup-shrinkwrap")
         else:
             for key in ("guides_from", "survey", "pit_cache"):
                 path = path_value(config, key)

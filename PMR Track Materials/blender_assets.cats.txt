@@ -1,5 +1,6 @@
 VERSION 1
 
+adffc5b5-c501-54a2-89ae-6b15182f6d3a:Barrier Placement:Barrier Placement
 2f17c19a-9c3c-5a50-b6bd-04b64eaabb69:Drag onto Track Tools:Drag onto Track Tools
 36deb0f8-0482-5315-9608-f77114005c83:Drag onto Track Tools/Kerbs:Kerbs
 2908d7f0-93c5-5149-90ad-72877eab84f4:Drag onto Track Tools/Kerbs/Blue Mount:Blue Mount
@@ -45,3 +46,7 @@ bf1e5839-2df7-5561-9ec1-f25fb87959bc:Surface Materials/Kerbs/Sao Paulo/Original 
 651b461a-d4b7-55fc-88f7-f5e950ad301a:Surface Materials/Kerbs/Terrain:Terrain
 f0c5531a-5978-5b54-9267-8fcf99a97da7:Surface Materials/Kerbs/Test Track:Test Track
 52de39a0-2b04-5048-8c75-e4558de7dc79:Surface Materials/Kerbs/Zolder:Zolder
+769040c4-c41f-5611-9f8f-283e911d3fb2:Surface Materials/Road Markings:Road Markings
+abdd6b60-4a14-5679-8892-164fd17ef543:Trackside Placement:Trackside Placement
+80c69e6a-7a5b-5c6e-8dcd-441dcca1ab91:Trackside Placement/Paddock Buildings:Paddock Buildings
+02c4b226-8ada-5af2-8d98-a13e78e30909:Trackside Placement/Spectator Structures:Spectator Structures

@@ -8,12 +8,19 @@ from struct import unpack
 
 SHADER = "$data/shaders/str4_terrainShader.xml"
 SHADER_MAPPINGS = "$data/shaders/blenderparammappings/str4_terrainShaderMappings.xml"
+PAINT_SHADER = "$data/shaders/str4_terrainOverlayShader.xml"
+PAINT_MAPPINGS = "$data/shaders/blenderparammappings/str4_terrainOverlayShaderMappings.xml"
 TEXTURE_SLOTS = ("layer1_albedo_input", "layer1_orh_input", "layer1_normal_input")
 DEFAULT_GAME = Path(os.environ.get("ProgramFiles(x86)", "C:/Program Files (x86)")) / (
     "Steam/steamapps/common/Project Motor Racing"
 )
 TEST_TEXTURES = Path(__file__).resolve().parent / "PMR1_Test_track/PMR1_Test_track/terrain/textures"
 KERB_UV_PROPERTY = "pmrKerbUV"
+PAINT_UV_PROPERTY = "pmrPaintUV"
+PAINT_NAME = "White Edge Line"
+PAINT_TEXTURES = tuple(f"tracks/OVERLAYS/T_ter_overlays_whitelines2_{suffix}.dds" for suffix in ("aa", "orh", "n"))
+# Match the old Ruapuna paint strip. The input ribbon has U along and V=0–1 across.
+PAINT_UV = (1.0, (347 - 35) / 1024, 35 / 1024, 1.0)
 
 # Albedo, ORH, normal and the world-space tile size in metres.
 SURFACES = {
@@ -140,10 +147,14 @@ def material_signature(paths):
 
 def asset_surface(shader, variation, textures, kerb_signatures=None):
     """Identify a pack material by its shader and three maps, even after a rename."""
-    if (not isinstance(shader, str) or not shader.replace("\\", "/").casefold().endswith(
-            SHADER.removeprefix("$data").casefold()) or variation != "basic"):
+    if not isinstance(shader, str) or variation != "basic":
         return None
+    shader = shader.replace("\\", "/").casefold()
     filenames = material_signature(textures)
+    if shader.endswith(PAINT_SHADER.removeprefix("$data").casefold()):
+        return PAINT_NAME if filenames == material_signature(PAINT_TEXTURES) else None
+    if not shader.endswith(SHADER.removeprefix("$data").casefold()):
+        return None
     if kerb_signatures and filenames in kerb_signatures:
         return kerb_signatures[filenames]
     return next((name for name, sources in SURFACES.items()
