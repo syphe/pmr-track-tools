@@ -27,6 +27,7 @@ CONFORMED_TERRAIN = "pmr_terrain_conformed"
 LOCATOR = "$data/core/vehiclePlacement/grid_locator.i3d"
 SIDES = ("centre_spline", "left_spline", "right_spline")
 GROUND = "csm/preview_ground.i3d"
+EDITOR_BUILD_MARKER = ".pmr-build-output"
 GAME_LAYOUT = "Scene/TransformGroup[@name='game_data']/TransformGroup[@name='layouts']/TransformGroup[@name='default']"
 
 
@@ -533,6 +534,51 @@ def verify_package(mod, game, guides):
                 raise ValueError(f"Missing shape payload for {path.name}.")
 
 
+def publish_build(mod, pending, output, editor_mod, *, replace):
+    """Publish the verified ZIP and its unpacked scene, restoring the prior scene on failure."""
+    editor_mod.parent.mkdir(exist_ok=True)
+    if editor_mod.resolve() != editor_mod:
+        raise ValueError(f"The unpacked build path must be inside the build folder: {editor_mod}")
+    lock = output.with_name(f".{output.stem}.publish.lock")
+    try:
+        lock.touch(exist_ok=False)
+    except FileExistsError as error:
+        raise ValueError(f"Another build is publishing {output.name}: {lock}") from error
+
+    # Keep the previous scene outside staging so it survives a failed rollback.
+    backup = mod.parent.with_name(mod.parent.name + "-earlier-editor-build")
+    try:
+        if (output.exists() or editor_mod.exists()) and not replace:
+            raise FileExistsError("The build output exists. Use --replace to rebuild it.")
+        if editor_mod.exists():
+            if not (editor_mod / EDITOR_BUILD_MARKER).is_file():
+                raise FileExistsError(f"The unpacked build folder already contains a different mod: {editor_mod}")
+            editor_mod.rename(backup)
+        try:
+            mod.rename(editor_mod)
+            try:
+                pending.replace(output)
+            except BaseException:
+                editor_mod.rename(mod)
+                raise
+        except BaseException:
+            if backup.exists():
+                try:
+                    backup.rename(editor_mod)
+                except OSError as error:
+                    raise OSError(f"Could not restore the previous unpacked build. It is saved at {backup}.") from error
+            raise
+        if backup.exists():
+            if backup.resolve() != backup:
+                raise OSError(f"Previous unpacked build path changed: {backup}")
+            try:
+                shutil.rmtree(backup)
+            except OSError:
+                print(f"Previous unpacked build retained at {backup}")
+    finally:
+        lock.unlink()
+
+
 def main(argv):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--blend", type=Path, required=True)
@@ -554,14 +600,19 @@ def main(argv):
         parser.error("--output must be named PMR1_<name>.zip.")
     if output.exists() and not args.replace:
         parser.error("The ZIP exists. Use --replace to rebuild it.")
+    editor_mod = output.parent / "editor" / output.stem
     try:
         from PIL import Image  # noqa: F401
         options = {name: getattr(args, name).resolve(strict=True) for name in
                    ("blend", "mod", "game", "blender", "exporter")}
         source = options["mod"]
-        if not args.project_root and output.is_relative_to(source):
+        metadata_source = args.metadata_mod.resolve(strict=True) if args.metadata_mod else source
+        if any(path.is_relative_to(editor_mod) for path in (*options.values(), metadata_source)):
+            raise ValueError(f"Keep build inputs outside {editor_mod}.")
+        if not args.project_root and any(path.is_relative_to(source) for path in (output, editor_mod)):
             raise ValueError("Write the ZIP beside or outside the editable mod.")
-        if args.project_root and output.is_relative_to(definition_path(source).parent.parent):
+        if args.project_root and any(path.is_relative_to(definition_path(source).parent.parent)
+                                     for path in (output, editor_mod)):
             raise ValueError("Write the ZIP outside the track asset folder.")
         converter = (options["exporter"] / "util/i3dConverter.exe").resolve(strict=True)
         output.parent.mkdir(parents=True, exist_ok=True)
@@ -576,10 +627,11 @@ def main(argv):
                 identity = None
             else:
                 shutil.copytree(source, mod)
-                metadata = args.metadata_mod.resolve(strict=True)
+                metadata = metadata_source
                 name = args.name
                 identity = output.stem.removeprefix("PMR1_").lower()
             master = master_scene(mod)
+            master_relative = master.relative_to(mod)
             report = stage / "guides.json"
             worker = [str(options["blender"]), "--background", "--factory-startup", "--disable-autoexec",
                       str(options["blend"]), "--python-exit-code", "1", "--python", str(Path(__file__).resolve()),
@@ -588,8 +640,8 @@ def main(argv):
             guides = json.loads(report.read_text(encoding="utf-8"))
             exporter = ["--blend", str(options["blend"]), "--mod", str(mod), "--blender", str(options["blender"]),
                         "--game", str(options["game"]), "--exporter", str(options["exporter"]), "--replace"]
-            export_surface(exporter, build_terrain_cutout=True)
-            export_surface([*exporter, "--track"], build_terrain_cutout=True)
+            export_surface(exporter, build_terrain_cutout=True, announce=False)
+            export_surface([*exporter, "--track"], build_terrain_cutout=True, announce=False)
             populate_scene(master, guides)
             build_metadata(mod, metadata, guides, name, identity)
             use_dds_textures(master.parent)
@@ -604,12 +656,14 @@ def main(argv):
             with zipfile.ZipFile(pending) as archive:
                 if archive.testzip() is not None:
                     raise ValueError("The test ZIP failed its integrity check.")
-            pending.replace(output)
+            (mod / EDITOR_BUILD_MARKER).touch()
+            publish_build(mod, pending, output, editor_mod, replace=args.replace)
     except ImportError as error:
         parser.exit(1, f"The packager needs Pillow. Use the LidarToolbox Python environment. {error}\n")
     except (OSError, ValueError, KeyError, ET.ParseError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"PMR preview build failed. {error}\n")
     print(f"Built and verified {output}")
+    print(f"Open or reload in GIANTS Editor: {editor_mod / master_relative}")
 
 
 if __name__ == "__main__":

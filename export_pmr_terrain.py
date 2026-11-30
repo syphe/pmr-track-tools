@@ -729,7 +729,7 @@ def run_blender(args, output=None):
         raise ValueError(f"Blender exited with code {result.returncode}. See the export diagnostics above.")
 
 
-def main(argv=None, *, build_terrain_cutout=False):
+def main(argv=None, *, build_terrain_cutout=False, announce=True):
     from pmr_staging import staging_directory
 
     parser = argparse.ArgumentParser(description=__doc__)
@@ -789,8 +789,9 @@ def main(argv=None, *, build_terrain_cutout=False):
                 publish(master, target, bundle, master_stage / "master.i3d", args.replace)
     except (OSError, ValueError, KeyError, ET.ParseError) as error:
         parser.exit(1, f"{kind.capitalize()} export failed. {error}\n")
-    print(f"Exported {kind} asset: {target / (args.asset + '.i3d')}")
-    print(f"Open the lit track scene in GIANTS Editor: {master}")
+    if announce:
+        print(f"Exported {kind} asset: {target / (args.asset + '.i3d')}")
+        print(f"Open the lit track scene in GIANTS Editor: {master}")
 
 
 if __name__ == "__main__":
