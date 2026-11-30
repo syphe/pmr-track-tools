@@ -25,6 +25,7 @@ COMMANDS = (
     "setup-blender",
     "refresh-splines",
     "build",
+    "package-grass",
     "install",
 )
 
@@ -101,6 +102,13 @@ def run_command(command, project):
     archive = project / "build" / f"PMR1_{definition.stem}.zip"
     if command == "install":
         install_package(project, definition, archive, path_value(tools, "mods") or default_mods())
+        return
+
+    if command == "package-grass":
+        python = path_value(tools, "build_python", Path(sys.executable))
+        game = path_value(tools, "game", DEFAULT_GAME)
+        subprocess.run([str(python), "-B", str(ROOT / "export_pmr_gameplay.py"), "--package-grass",
+                        "--game", str(game), "--output", str(archive)], check=True)
         return
 
     blend = path_value(config, "blend")

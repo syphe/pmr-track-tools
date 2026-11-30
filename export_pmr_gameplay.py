@@ -1,6 +1,7 @@
 """Build a local PMR test ZIP from Blender gameplay guides and an editable mod."""
 
 import argparse
+from contextlib import contextmanager
 import json
 import math
 from pathlib import Path
@@ -13,11 +14,15 @@ import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from export_pmr_terrain import (
-    DEFAULT_GAME, MANAGED_LAYOUT, PROGRAM_FILES, definition_path, enable_terrain_cutout, find_scene_collection,
+    DEFAULT_GAME, MANAGED_LAYOUT, PROGRAM_FILES, convert_asset, definition_path, enable_terrain_cutout, find_scene_collection,
     master_scene, terrain_simple_modifiers, write_xml, xml_root,
 )
 from export_pmr_terrain import main as export_surface
 from pmr_i3d import find_directional_light, next_node_id
+from pmr_grass import GROUND as GRASS_GROUND, PLACEMENT as GRASS_PLACEMENT
+from pmr_editor import EDITOR_SHADERS, prepare_editor_shaders, restore_stock_references
+from pmr_grass import DENSITY_GROUP, SOURCE_NAME, add_grass_source, grass_source, strip_grass_sources
+from pmr_grass_bake import BAKE_SUFFIXES, bake_files, restore_stock_distribution
 from pmr_staging import staging_directory
 
 
@@ -144,21 +149,23 @@ def write_collision(bpy, guides, destination):
     import numpy as np
     from mathutils import Vector
     from mathutils.bvhtree import BVHTree
+    from pmr_grass import blocker_tree, excludes_grass, terrain_grass_weights, write_grass_assets
 
     scene = bpy.context.scene
     depsgraph = bpy.context.evaluated_depsgraph_get()
 
-    def geometry(name):
+    def geometry(name, *, collect_grass=False):
         group = find_scene_collection(scene, name)
         if not group:
             raise ValueError(f"Missing {name!r} collection for ground collision.")
         vertices, triangles = [], []
+        weights, grass_faces = [], []
         start = 0
         for obj in group.all_objects:
             if obj.type not in {"MESH", "CURVE"} or not obj.visible_get():
                 continue
             source = obj.evaluated_get(depsgraph)
-            mesh = source.to_mesh()
+            mesh = source.to_mesh(preserve_all_data_layers=collect_grass, depsgraph=depsgraph)
             try:
                 if not mesh.polygons:
                     continue
@@ -167,14 +174,28 @@ def write_collision(bpy, guides, destination):
                 faces = np.asarray([tuple(t.vertices) for t in mesh.loop_triangles], dtype=np.int32)
                 vertices.append(verts)
                 triangles.append(faces + start)
+                if collect_grass:
+                    group_weights = terrain_grass_weights(source, mesh)
+                    weights.append(group_weights if group_weights is not None else np.zeros(len(verts), dtype=np.float32))
+                    eligible = {i for i, slot in enumerate(source.material_slots) if not excludes_grass(slot.material)}
+                    grass_faces.extend(group_weights is not None and (
+                        not source.material_slots or mesh.polygons[tri.polygon_index].material_index in eligible)
+                        for tri in mesh.loop_triangles)
                 start += len(verts)
             finally:
                 source.to_mesh_clear()
         if not vertices:
             raise ValueError(f"No evaluated mesh geometry in {name!r}.")
-        return np.concatenate(vertices), np.concatenate(triangles)
+        combined = np.concatenate(vertices), np.concatenate(triangles)
+        if collect_grass:
+            return *combined, np.concatenate(weights), np.asarray(grass_faces, dtype=bool)
+        return combined
 
-    land, triangles = geometry("terrain")
+    terrain_collection = find_scene_collection(scene, "terrain")
+    painted = terrain_collection is not None and any(
+        obj.type == "MESH" and obj.visible_get() and obj.vertex_groups.get(DENSITY_GROUP) is not None
+        for obj in terrain_collection.all_objects)
+    land, triangles, *grass = geometry("terrain", collect_grass=painted)
     road, road_triangles = geometry("track")
     terrain = BVHTree.FromPolygons(land.tolist(), triangles.tolist(), all_triangles=True)
     main_road = BVHTree.FromPolygons(road.tolist(), road_triangles.tolist(), all_triangles=True)
@@ -296,6 +317,12 @@ def write_collision(bpy, guides, destination):
     guides["bounds"] = [land.min(axis=0).tolist(), land.max(axis=0).tolist()]
     if conformed:
         guides["road_collision_tiles"] = sum(shape.get("name").startswith("road_") for shape in scene_node)
+    if painted:
+        weights, grass_faces = grass
+        grass_faces &= (kinds != 3) & weights[triangles].any(axis=1)
+        if grass_faces.any():
+            blockers = blocker_tree(bpy, depsgraph, road, road_triangles)
+            guides["grass"] = write_grass_assets(destination.parent.parent, land, triangles[grass_faces], weights, blockers)
     print(f"{surface_report}, {len(guides['grids'])} grid slots and "
           f"{len(guides['pits'])} pit stalls. Built {len(scene_node)} collision tiles.", flush=True)
 
@@ -517,6 +544,9 @@ def verify_package(mod, game, guides):
         if (asphalt is None or len(road_tiles) != guides["road_collision_tiles"]
                 or any(tile.get("materialIds") != asphalt.get("materialId") for tile in road_tiles)):
             raise ValueError("The converted road collision must use road_csm on every road tile.")
+
+
+def verify_assets(mod, game):
     for path in mod.rglob("*.i3d"):
         data = xml_root(path)
         for entry in data.findall("Files/File"):
@@ -534,20 +564,89 @@ def verify_package(mod, game, guides):
                 raise ValueError(f"Missing shape payload for {path.name}.")
 
 
-def publish_build(mod, pending, output, editor_mod, *, replace):
-    """Publish the verified ZIP and its unpacked scene, restoring the prior scene on failure."""
-    editor_mod.parent.mkdir(exist_ok=True)
-    if editor_mod.resolve() != editor_mod:
-        raise ValueError(f"The unpacked build path must be inside the build folder: {editor_mod}")
+@contextmanager
+def publish_lock(output):
     lock = output.with_name(f".{output.stem}.publish.lock")
     try:
         lock.touch(exist_ok=False)
     except FileExistsError as error:
         raise ValueError(f"Another build is publishing {output.name}: {lock}") from error
+    try:
+        yield
+    finally:
+        lock.unlink()
+
+
+def write_package(mod, pending, *, overrides=None, grass_master=None):
+    suffixes = {".xml", ".dds", ".i3d", ".shapes", ".tdef"} | BAKE_SUFFIXES
+    baked = bool(overrides)
+    overrides = overrides or {}
+    editor_shaders = mod / EDITOR_SHADERS
+    has_editor_shaders = editor_shaders.is_dir()
+    editor_only = set()
+    if grass_master is not None:
+        for asset in (GRASS_PLACEMENT, GRASS_GROUND):
+            scene = grass_master.parent / asset
+            editor_only.update((scene, scene.with_suffix(".i3d.shapes")))
+    with zipfile.ZipFile(pending, "w", zipfile.ZIP_DEFLATED, compresslevel=3) as archive:
+        for path in sorted(mod.rglob("*")):
+            if (not path.is_file() or path.suffix.lower() not in suffixes or path in overrides or path in editor_only
+                    or path.is_relative_to(editor_shaders)):
+                continue
+            if grass_master is not None and path.parent == grass_master.parent and path.name.startswith(SOURCE_NAME):
+                continue
+            name = path.relative_to(mod).as_posix()
+            if path == grass_master or (has_editor_shaders and path.suffix.lower() == ".i3d"):
+                root = xml_root(path)
+                restored = has_editor_shaders and restore_stock_references(root, path, mod)
+                if path == grass_master:
+                    strip_grass_sources(root, baked=baked)
+                if restored or path == grass_master:
+                    archive.writestr(name, ET.tostring(root, encoding="utf-8", xml_declaration=True))
+                    continue
+            archive.write(path, name)
+        for path, source in overrides.items():
+            archive.write(source, path.relative_to(mod).as_posix())
+    with zipfile.ZipFile(pending) as archive:
+        if archive.testzip() is not None:
+            raise ValueError("The test ZIP failed its integrity check.")
+
+
+def package_grass(output, editor_mod, game):
+    if not (editor_mod / EDITOR_BUILD_MARKER).is_file():
+        raise ValueError("Run build to create the unpacked track for GIANTS Editor.")
+    with publish_lock(output):
+        if editor_mod.resolve() != editor_mod:
+            raise ValueError(f"The unpacked build path must be inside the build folder: {editor_mod}")
+        master = master_scene(editor_mod)
+        if grass_source(xml_root(master)) is None:
+            raise ValueError("The unpacked track has no generated grass. Paint Grass Density in Blender and run build.")
+        verify_assets(editor_mod, game)
+        with staging_directory(output.parent, ".pmr-grass-package-") as stage:
+            baked = bake_files(master.parent, stage, game)
+            editor_atlases = [(path, master.parent / name) for name, path in baked.items() if path.parent == stage]
+            if (editor_mod / EDITOR_SHADERS).is_dir():
+                distribution = f"{SOURCE_NAME}.ppgdis"
+                baked[distribution] = restore_stock_distribution(
+                    baked[distribution], stage / distribution, EDITOR_SHADERS)
+            overrides = {master.parent / name: source for name, source in baked.items()}
+            pending = stage / output.name
+            write_package(editor_mod, pending, overrides=overrides, grass_master=master)
+            for source, destination in editor_atlases:
+                source.replace(destination)
+            pending.replace(output)
+    print(f"Built and verified {output} with PPGrass.")
+
+
+def publish_build(mod, pending, output, editor_mod, *, replace):
+    """Publish the verified ZIP and its unpacked scene, restoring the prior scene on failure."""
+    editor_mod.parent.mkdir(exist_ok=True)
+    if editor_mod.resolve() != editor_mod:
+        raise ValueError(f"The unpacked build path must be inside the build folder: {editor_mod}")
 
     # Keep the previous scene outside staging so it survives a failed rollback.
     backup = mod.parent.with_name(mod.parent.name + "-earlier-editor-build")
-    try:
+    with publish_lock(output):
         if (output.exists() or editor_mod.exists()) and not replace:
             raise FileExistsError("The build output exists. Use --replace to rebuild it.")
         if editor_mod.exists():
@@ -575,17 +674,16 @@ def publish_build(mod, pending, output, editor_mod, *, replace):
                 shutil.rmtree(backup)
             except OSError:
                 print(f"Previous unpacked build retained at {backup}")
-    finally:
-        lock.unlink()
 
 
 def main(argv):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--blend", type=Path, required=True)
-    parser.add_argument("--mod", type=Path, required=True, help="Editable scaffold with exported terrain and track")
+    parser.add_argument("--blend", type=Path)
+    parser.add_argument("--mod", type=Path, help="Editable scaffold with exported terrain and track")
     inputs = parser.add_mutually_exclusive_group(required=True)
     inputs.add_argument("--metadata-mod", type=Path, help="Existing mod with complete track metadata and climate")
     inputs.add_argument("--project-root", action="store_true", help="Read the manifest and assets directly from --mod")
+    inputs.add_argument("--package-grass", action="store_true", help="Package the PPGrass bake from the unpacked build")
     parser.add_argument("--output", type=Path, required=True, help="Output ZIP named PMR1_<name>.zip")
     parser.add_argument("--name", help="Track name for the legacy build mode")
     parser.add_argument("--game", type=Path, default=DEFAULT_GAME)
@@ -593,16 +691,21 @@ def main(argv):
     parser.add_argument("--exporter", type=Path, default=Path.home() / "AppData/Roaming/Blender Foundation/Blender/4.5/scripts/addons/io_export_i3d")
     parser.add_argument("--replace", action="store_true")
     args = parser.parse_args(argv)
-    if not args.project_root and not args.name:
+    if not args.package_grass and (args.blend is None or args.mod is None):
+        parser.error("Building a track requires --blend and --mod.")
+    if args.metadata_mod and not args.name:
         parser.error("--metadata-mod requires --name.")
     output = args.output.resolve()
     if output.suffix.lower() != ".zip" or not re.fullmatch(r"PMR1_[A-Za-z0-9_]+", output.stem):
         parser.error("--output must be named PMR1_<name>.zip.")
-    if output.exists() and not args.replace:
+    if output.exists() and not args.replace and not args.package_grass:
         parser.error("The ZIP exists. Use --replace to rebuild it.")
     editor_mod = output.parent / "editor" / output.stem
     try:
         from PIL import Image  # noqa: F401
+        if args.package_grass:
+            package_grass(output, editor_mod, args.game.resolve(strict=True))
+            return
         options = {name: getattr(args, name).resolve(strict=True) for name in
                    ("blend", "mod", "game", "blender", "exporter")}
         source = options["mod"]
@@ -647,15 +750,21 @@ def main(argv):
             use_dds_textures(master.parent)
             convert(master.parent / GROUND, converter, options["game"])
             convert(master, converter, options["game"])
+            if guides.get("grass"):
+                for asset in (GRASS_PLACEMENT, GRASS_GROUND):
+                    result = convert_asset(master.parent / asset, converter, options["game"])
+                    if asset == GRASS_PLACEMENT:
+                        scene = result.find("Scene")
+                        shapes = result.findall("Scene//Shape")
+                        if (scene is None or len(scene) != 1 or not shapes
+                                or any(shape.get("grassMetaDataProvider") != "true" for shape in shapes)):
+                            raise ValueError("The converted grass placement needs one reference root and metadata provider shapes.")
+                add_grass_source(master)
             verify_package(mod, options["game"], guides)
+            verify_assets(mod, options["game"])
             pending = stage / output.name
-            with zipfile.ZipFile(pending, "w", zipfile.ZIP_DEFLATED, compresslevel=3) as archive:
-                for path in sorted(mod.rglob("*")):
-                    if path.is_file() and path.suffix.lower() in {".xml", ".dds", ".i3d", ".shapes", ".tdef"}:
-                        archive.write(path, path.relative_to(mod).as_posix())
-            with zipfile.ZipFile(pending) as archive:
-                if archive.testzip() is not None:
-                    raise ValueError("The test ZIP failed its integrity check.")
+            write_package(mod, pending, grass_master=master if guides.get("grass") else None)
+            prepare_editor_shaders(mod, options["game"])
             (mod / EDITOR_BUILD_MARKER).touch()
             publish_build(mod, pending, output, editor_mod, replace=args.replace)
     except ImportError as error:
@@ -664,6 +773,8 @@ def main(argv):
         parser.exit(1, f"PMR preview build failed. {error}\n")
     print(f"Built and verified {output}")
     print(f"Open or reload in GIANTS Editor: {editor_mod / master_relative}")
+    if guides.get("grass"):
+        print("Compile PPGrass_Inner in the unpacked scene, then run package-grass to add the bake to the ZIP.")
 
 
 if __name__ == "__main__":
