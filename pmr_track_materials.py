@@ -19,6 +19,12 @@ KERB_UV_PROPERTY = "pmrKerbUV"
 PAINT_UV_PROPERTY = "pmrPaintUV"
 PAINT_NAME = "White Edge Line"
 PAINT_TEXTURES = tuple(f"tracks/OVERLAYS/T_ter_overlays_whitelines2_{suffix}.dds" for suffix in ("aa", "orh", "n"))
+GRID_MARKINGS_NAME = "Test Track Grid Markings"
+GRID_MARKINGS_TEXTURES = ("tt_grid_a.dds", "tt_grid_orh.dds", "tt_grid_n.dds")
+OVERLAY_SURFACES = {
+    PAINT_NAME: PAINT_TEXTURES,
+    GRID_MARKINGS_NAME: GRID_MARKINGS_TEXTURES,
+}
 # Match the old Ruapuna paint strip. The input ribbon has U along and V=0–1 across.
 PAINT_UV = (1.0, (347 - 35) / 1024, 35 / 1024, 1.0)
 
@@ -152,10 +158,15 @@ def asset_surface(shader, variation, textures, kerb_signatures=None):
     shader = shader.replace("\\", "/").casefold()
     filenames = material_signature(textures)
     if shader.endswith(PAINT_SHADER.removeprefix("$data").casefold()):
-        return PAINT_NAME if filenames == material_signature(PAINT_TEXTURES) else None
+        return next((name for name, sources in OVERLAY_SURFACES.items()
+                     if filenames == material_signature(sources)), None)
     if not shader.endswith(SHADER.removeprefix("$data").casefold()):
         return None
     if kerb_signatures and filenames in kerb_signatures:
         return kerb_signatures[filenames]
     return next((name for name, sources in SURFACES.items()
                  if filenames == tuple(f"{stem}.dds" for stem in sources[:3])), None)
+
+
+def is_overlay_surface(surface):
+    return surface in OVERLAY_SURFACES

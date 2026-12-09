@@ -8,6 +8,10 @@ from pmr_i3d import next_node_id, static_collision_scene, validate_static_collis
 
 
 STOCK_MODEL = "pmr_stock_i3d"
+FENCED_GUIDE = "pmr_fenced_concrete_barrier"
+FOOTPRINT_INDEX = "pmr_barrier_footprint_index"
+PREVIEW_U = "pmr_barrier_preview_u"
+PREVIEW_V = "pmr_barrier_preview_v"
 SECTIONS_PER_SHAPE = 120
 
 
@@ -46,6 +50,86 @@ class BarrierRun:
     stock: StockBarrier
     joints: tuple
     widths: tuple[float, ...]
+    fenced: bool = False
+
+
+def _fenced_ground_target(obj):
+    for modifier in obj.modifiers:
+        if modifier.type != "NODES" or modifier.node_group is None:
+            continue
+        socket = next((item for item in modifier.node_group.interface.items_tree
+                       if item.item_type == "SOCKET" and item.in_out == "INPUT" and item.name == "Ground"), None)
+        if socket is not None:
+            return modifier.get(socket.identifier)
+    return None
+
+
+def _ground_tree_in_guide_space(obj, ground, depsgraph):
+    from mathutils.bvhtree import BVHTree
+
+    evaluated = ground.evaluated_get(depsgraph)
+    mesh = evaluated.to_mesh()
+    try:
+        if mesh is None or not mesh.polygons:
+            raise ValueError(f"Ground target {ground.name!r} has no evaluated mesh faces.")
+        to_guide = obj.matrix_world.inverted_safe() @ evaluated.matrix_world
+        vertices = [to_guide @ vertex.co for vertex in mesh.vertices]
+        polygons = [polygon.vertices[:] for polygon in mesh.polygons]
+        return BVHTree.FromPolygons(vertices, polygons)
+    finally:
+        evaluated.to_mesh_clear()
+
+
+def _fenced_curve_joints(obj, stock, depsgraph):
+    from mathutils import Vector
+
+    spline = obj.data.splines[0]
+    if spline.type != "POLY":
+        raise ValueError(f"{obj.name!r} needs an open Poly curve for the fenced barrier guide.")
+    points = []
+    for point in spline.points:
+        world_point = obj.matrix_world @ Vector(point.co[:3])
+        if not points or (world_point - points[-1]).length > 1e-6:
+            points.append(world_point)
+    if len(points) < 2:
+        raise ValueError(f"{obj.name!r} needs at least two distinct curve points.")
+    lengths = [(b - a).length for a, b in zip(points, points[1:])]
+    total = sum(lengths)
+    if total < 0.001:
+        raise ValueError(f"{obj.name!r} needs at least two distinct curve points.")
+
+    sections = max(1, round(total / stock.length))
+    joints = []
+    segment = 0
+    travelled = 0.0
+    for index in range(sections + 1):
+        target = total * index / sections
+        while segment < len(lengths) - 1 and travelled + lengths[segment] < target:
+            travelled += lengths[segment]
+            segment += 1
+        factor = (target - travelled) / lengths[segment]
+        point = points[segment].lerp(points[segment + 1], factor)
+        joints.append(tuple(point))
+
+    ground = _fenced_ground_target(obj)
+    if ground is not None:
+        tree = _ground_tree_in_guide_space(obj, ground, depsgraph)
+        to_guide = obj.matrix_world.inverted_safe()
+        to_world = obj.matrix_world
+        offset = Vector((0, 0, 0.03))
+        direction = Vector((0, 0, -1))
+        projected = []
+        for index, point in enumerate(joints):
+            origin = to_guide @ Vector(point) + Vector((0, 0, 50))
+            hit, _normal, _face, _distance = tree.ray_cast(origin, direction, 100)
+            if hit is None:
+                raise ValueError(
+                    f"Ground target {ground.name!r} does not reach barrier section {index + 1} "
+                    f"on {obj.name!r}. Extend the ground mesh or adjust the guide."
+                )
+            projected.append(tuple(to_world @ (hit + offset)))
+        joints = projected
+    return tuple(joints), tuple(stock.width for _ in joints)
 
 
 def read_barrier_runs(bpy, game):
@@ -70,20 +154,55 @@ def read_barrier_runs(bpy, game):
             raise FileNotFoundError(f"Missing stock barrier {stock.path} under {game}.")
         if obj.type != "CURVE" or len(obj.data.splines) != 1 or obj.data.splines[0].use_cyclic_u:
             raise ValueError(f"{obj.name!r} needs a single open barrier curve.")
+        fenced = bool(obj.get(FENCED_GUIDE))
+        if fenced:
+            joints, widths = _fenced_curve_joints(obj, stock, depsgraph)
+            runs.append(BarrierRun(obj.name, stock, joints, widths, fenced=True))
+            continue
         evaluated = obj.evaluated_get(depsgraph)
         mesh = evaluated.to_mesh()
         try:
-            # Curve to Mesh produces two vertices per joint. Check the wire
-            # topology before using those pairs to recover the placed bays.
-            count = len(mesh.vertices) if mesh is not None else 0
-            if count < 4 or count % 2 or mesh.polygons:
+            if mesh is None:
                 raise ValueError(f"{obj.name!r} needs its Stock Barrier Footprint modifier enabled.")
-            rungs = {(i, i + 1) for i in range(0, count, 2)}
-            rails = {(i, i + 2) for i in range(count - 2)}
-            if {tuple(sorted(edge.vertices)) for edge in mesh.edges} != rungs | rails:
-                raise ValueError(f"{obj.name!r} does not evaluate to a continuous stock barrier footprint.")
+            footprint_index = mesh.attributes.get(FOOTPRINT_INDEX)
+            if footprint_index is None:
+                # Older guides contain only the wire footprint, with no preview mesh.
+                count = len(mesh.vertices)
+                if count < 4 or count % 2 or mesh.polygons:
+                    raise ValueError(f"{obj.name!r} needs its Stock Barrier Footprint modifier enabled.")
+                wire_indices = list(range(count))
+            else:
+                ordered = sorted((int(item.value), index) for index, item in enumerate(footprint_index.data)
+                                 if item.value > 0)
+                if len(ordered) < 4 or len(ordered) % 2 or [value for value, _ in ordered] != list(
+                    range(1, len(ordered) + 1)
+                ):
+                    raise ValueError(f"{obj.name!r} has an invalid stock barrier footprint index.")
+                wire_indices = [index for _, index in ordered]
+                wire_vertices = set(wire_indices)
+                rungs = {
+                    tuple(sorted((wire_indices[i], wire_indices[i + 1])))
+                    for i in range(0, len(wire_indices), 2)
+                }
+                rails = {
+                    tuple(sorted((wire_indices[i], wire_indices[i + 2])))
+                    for i in range(len(wire_indices) - 2)
+                }
+                edges = {tuple(sorted(edge.vertices)) for edge in mesh.edges
+                         if edge.vertices[0] in wire_vertices and edge.vertices[1] in wire_vertices}
+                if edges != rungs | rails:
+                    raise ValueError(f"{obj.name!r} does not evaluate to a continuous stock barrier footprint.")
+
+            count = len(wire_indices)
+            if count < 4 or count % 2:
+                raise ValueError(f"{obj.name!r} needs its Stock Barrier Footprint modifier enabled.")
+            if footprint_index is None:
+                rungs = {(i, i + 1) for i in range(0, count, 2)}
+                rails = {(i, i + 2) for i in range(count - 2)}
+                if {tuple(sorted(edge.vertices)) for edge in mesh.edges} != rungs | rails:
+                    raise ValueError(f"{obj.name!r} does not evaluate to a continuous stock barrier footprint.")
             world = evaluated.matrix_world
-            pairs = [(world @ mesh.vertices[i].co, world @ mesh.vertices[i + 1].co)
+            pairs = [(world @ mesh.vertices[wire_indices[i]].co, world @ mesh.vertices[wire_indices[i + 1]].co)
                      for i in range(0, count, 2)]
             joints = tuple(tuple((a + b) * 0.5) for a, b in pairs)
             widths = tuple((b - a).length for a, b in pairs)

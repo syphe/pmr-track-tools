@@ -23,6 +23,7 @@ XSI = "http://www.w3.org/2001/XMLSchema-instance"
 BARRIER_COLLISION_SUFFIX = "_barriers_csm"
 MARSHAL_COLLISION_SUFFIX = "_marshal_posts_csm"
 BUILDING_COLLISION_SUFFIX = "_buildings_csm"
+SANDTRAP_COLLISION_SUFFIX = "_sandtraps_csm"
 
 
 def find_scene_collection(scene, name):
@@ -151,7 +152,8 @@ def publish(master, target, bundle, updated_master, replace):
         root = xml_root(master)
         relative_asset = (target / f"{target.name}.i3d").relative_to(master.parent).as_posix()
         add_reference(root, relative_asset, target.name)
-        for suffix in (BARRIER_COLLISION_SUFFIX, MARSHAL_COLLISION_SUFFIX, BUILDING_COLLISION_SUFFIX):
+        for suffix in (BARRIER_COLLISION_SUFFIX, MARSHAL_COLLISION_SUFFIX, BUILDING_COLLISION_SUFFIX,
+                       SANDTRAP_COLLISION_SUFFIX):
             collision = (target / f"{target.name}{suffix}.i3d").relative_to(master.parent)
             update_collision_reference(root, collision, bundle)
         ensure_directional_light(root.find("Scene"), root.find(MANAGED_LAYOUT))
@@ -253,14 +255,21 @@ def bake_strip_uvs(mesh):
 
 
 def write_bounded_face_uv(layer, loops, coordinates):
-    # Shift complete faces by whole texture repeats before quantization.
+    # Unwrap cyclic-strip seam faces before shifting by whole texture repeats.
+    coordinates = [list(coordinate) for coordinate in coordinates]
+    for axis in range(2):
+        values = [coordinate[axis] for coordinate in coordinates]
+        if max(values) - min(values) > 64:
+            reference = coordinates[0][axis]
+            for coordinate in coordinates:
+                coordinate[axis] -= round(coordinate[axis] - reference)
     du, dv = (floor((sum(axis) / len(coordinates) + 16) / 32) * 32 for axis in zip(*coordinates))
     for corner, (u, v) in zip(loops, coordinates):
         layer[corner].vector = (u - du, v - dv)
 
 
 def bake_track_meshes(bpy, objects, asset):
-    from pmr_track_materials import PAINT_UV_PROPERTY
+    from pmr_track_materials import PAINT_UV_PROPERTY, TEXTURE_SLOTS, asset_surface, is_overlay_surface
 
     view_layer = bpy.context.view_layer
     depsgraph = bpy.context.evaluated_depsgraph_get()
@@ -292,7 +301,12 @@ def bake_track_meshes(bpy, objects, asset):
         obj.matrix_world = matrix
         used_materials = [mesh.materials[index] if index < len(mesh.materials) else None
                           for index in {face.material_index for face in mesh.polygons}]
-        if all(mat and PAINT_UV_PROPERTY in mat for mat in used_materials):
+        if all(mat and (
+            PAINT_UV_PROPERTY in mat or is_overlay_surface(asset_surface(
+                mat.get("customShader"), mat.get("customShaderVariation"),
+                [mat.get(f"customTexture_{slot}") for slot in TEXTURE_SLOTS],
+            ))
+        ) for mat in used_materials):
             obj["I3D_castsShadows"] = False
         objects.append(obj)
     view_layer.update()
@@ -300,8 +314,11 @@ def bake_track_meshes(bpy, objects, asset):
 
 
 def preflight(bpy, collection, names, *, track=False, asset="track_surface", game=None, kerb_signatures=None):
+    from pmr_fence import FENCE_COLLECTION, FENCE_MAPPINGS, FENCE_SLOTS, fence_surface
     from pmr_marshal_posts import MARSHAL_GUIDE
     from pmr_stock_buildings import BUILDING_GUIDE
+    from pmr_stock_trees import TREE_GUIDE
+    from pmr_sandtraps import SANDTRAP_COLLECTION
 
     scene = bpy.context.scene
     view_layer = bpy.context.view_layer
@@ -326,17 +343,21 @@ def preflight(bpy, collection, names, *, track=False, asset="track_surface", gam
             pit = find_scene_collection(scene, "pit")
             kerbs = next((item for item in scene.collection.children_recursive if item.name == "kerbs"), None)
             markings = scene.collection.children.get("markings")
-            for extra in (pit, kerbs, markings):
+            fences = find_scene_collection(scene, FENCE_COLLECTION)
+            sandtraps = find_scene_collection(scene, SANDTRAP_COLLECTION)
+            for extra in (pit, kerbs, markings, fences, sandtraps):
                 if extra:
                     objects.extend(obj for obj in extra.all_objects if obj.type not in ignored_types)
             objects = list(dict.fromkeys(objects))
-    objects = [obj for obj in objects if not obj.get(MARSHAL_GUIDE) and not obj.get(BUILDING_GUIDE)]
+    objects = [obj for obj in objects if not any(obj.get(key) for key in (MARSHAL_GUIDE, BUILDING_GUIDE, TREE_GUIDE))]
     if not objects:
         if track:
             raise ValueError(f"Collection {collection!r} contains no track objects.")
         raise ValueError(f"Collection {collection!r} contains no terrain meshes. {available}")
     if track:
-        from pmr_track_materials import PAINT_MAPPINGS, PAINT_NAME, SHADER, SHADER_MAPPINGS, TEXTURE_SLOTS, asset_surface
+        from pmr_track_materials import (
+            PAINT_MAPPINGS, SHADER, SHADER_MAPPINGS, TEXTURE_SLOTS, asset_surface, is_overlay_surface,
+        )
 
         if game is None or any(not (game / path.removeprefix("$")).is_file()
                                for path in (SHADER, SHADER_MAPPINGS)):
@@ -384,8 +405,13 @@ def preflight(bpy, collection, names, *, track=False, asset="track_surface", gam
                     maps = [material.get(f"customTexture_{slot}") for slot in TEXTURE_SLOTS]
                     surface = asset_surface(material.get("customShader"), material.get("customShaderVariation"),
                                             maps, kerb_signatures)
+                    expected_mappings = PAINT_MAPPINGS if is_overlay_surface(surface) else SHADER_MAPPINGS
+                    if not surface:
+                        maps = [material.get(f"customTexture_{slot}") for slot in FENCE_SLOTS]
+                        surface = fence_surface(material.get("customShader"), maps)
+                        if surface:
+                            expected_mappings = FENCE_MAPPINGS
                     mappings = material.get("customMappings")
-                    expected_mappings = PAINT_MAPPINGS if surface == PAINT_NAME else SHADER_MAPPINGS
                     if (not surface or not isinstance(mappings, str)
                             or mappings.replace("\\", "/").casefold() != expected_mappings.casefold()):
                         errors.append(f"{obj.name!r} uses {material.name!r} on faces in slot {index + 1}. "
@@ -450,7 +476,8 @@ def prepare_images(bpy, images, folder):
             image.filepath_raw = str(source)
 
 
-def export_blender(bpy, args, objects, images, kerb_signatures=None, barrier_runs=(), marshal_posts=(), buildings=()):
+def export_blender(bpy, args, objects, images, kerb_signatures=None, barrier_runs=(), marshal_posts=(), buildings=(),
+                   trees=(), sandtraps=()):
     import addon_utils
     from pmr_marshal_posts import (
         HUT_ASSET, HUT_NAME, add_marshal_references, marshal_collision_scene, validate_marshal_collision,
@@ -558,6 +585,14 @@ def export_blender(bpy, args, objects, images, kerb_signatures=None, barrier_run
     converted = convert_asset(args.output, converter, args.game)
     if args.track:
         validate_exported_track(converted, objects, kerb_signatures)
+    if trees:
+        from pmr_stock_trees import add_tree_references
+
+        # PMR's runtime loads its stock wind-enabled trees from these references.
+        # The standalone converter cannot compile the stock tree shader.
+        add_tree_references(converted, trees)
+        write_xml(converted, args.output)
+        print(f"Exported {len(trees)} stock tree placement(s).", flush=True)
     if barrier_runs:
         from pmr_stock_barriers import (
             barrier_collision_scene, validate_barrier_collision, validate_barrier_references,
@@ -569,6 +604,9 @@ def export_blender(bpy, args, objects, images, kerb_signatures=None, barrier_run
         validate_barrier_collision(convert_asset(collision, converter, args.game), barrier_runs)
         print(f"Exported {sum(len(run.joints) - 1 for run in barrier_runs)} stock barrier modules "
               f"with static collision across {len(barrier_runs)} run(s).", flush=True)
+        fence_bays = sum(len(run.joints) - 1 for run in barrier_runs if run.fenced)
+        if fence_bays:
+            print(f"Exported {fence_bays} PMR chain-link fence panel(s) on fenced barrier runs.", flush=True)
     if marshal_posts:
         validate_marshal_references(converted, marshal_posts)
         collision = args.output.with_name(f"{args.output.stem}{MARSHAL_COLLISION_SUFFIX}.i3d")
@@ -583,6 +621,13 @@ def export_blender(bpy, args, objects, images, kerb_signatures=None, barrier_run
             write_xml(building_collision_scene(collision.stem, solid), collision)
             validate_building_collision(convert_asset(collision, converter, args.game), solid)
         print(f"Exported {len(buildings)} stock building placement(s), with {len(solid)} solid colliders.", flush=True)
+    if sandtraps:
+        from pmr_sandtraps import sandtrap_collision_scene, validate_sandtrap_collision
+
+        collision = args.output.with_name(f"{args.output.stem}{SANDTRAP_COLLISION_SUFFIX}.i3d")
+        write_xml(sandtrap_collision_scene(collision.stem, sandtraps), collision)
+        validate_sandtrap_collision(convert_asset(collision, converter, args.game), sandtraps)
+        print(f"Exported {len(sandtraps)} gravel sand-trap collision surface(s).", flush=True)
 
 
 def convert_asset(path, converter, game, *, source=None):
@@ -604,7 +649,8 @@ def convert_asset(path, converter, game, *, source=None):
 
 
 def validate_exported_track(root, objects, kerb_signatures=None):
-    from pmr_track_materials import PAINT_NAME, TEXTURE_SLOTS, asset_surface
+    from pmr_fence import FENCE_ALPHA_PARAMS, FENCE_SLOTS, WIRE, fence_surface
+    from pmr_track_materials import TEXTURE_SLOTS, asset_surface, is_overlay_surface
 
     scene = root.find("Scene")
     shapes = scene.findall(".//Shape")
@@ -617,11 +663,21 @@ def validate_exported_track(root, objects, kerb_signatures=None):
             material = materials.get(material_id)
             if material is not None:
                 maps = {item.get("name"): files.get(item.get("fileId")) for item in material.findall("Custommap")}
-                surface = asset_surface(files.get(material.get("customShaderId")), material.get("customShaderVariation"),
+                shader = files.get(material.get("customShaderId"))
+                surface = asset_surface(shader, material.get("customShaderVariation"),
                                         [maps.get(slot) for slot in TEXTURE_SLOTS], kerb_signatures)
-                if surface == PAINT_NAME and material.get("alphaBlending") != "true":
-                    raise ValueError(f"The converted paint material on {shape.get('name')!r} lost alpha blending.")
+                if is_overlay_surface(surface) and material.get("alphaBlending") != "true":
+                    raise ValueError(f"The converted overlay material on {shape.get('name')!r} lost alpha blending.")
                 if surface:
+                    continue
+                fence = fence_surface(shader, [maps.get(slot) for slot in FENCE_SLOTS])
+                if fence == WIRE:
+                    params = {item.get("name"): item.get("value") for item in material.findall("CustomParameter")}
+                    if material.get("doubleSided") != "true" or any(
+                        float(params.get(key, 0)) != float(value) for key, value in FENCE_ALPHA_PARAMS.items()
+                    ):
+                        raise ValueError(f"The converted wire mesh on {shape.get('name')!r} lost its two-sided alpha cutout.")
+                if fence:
                     continue
             raise ValueError(f"The converted track shape {shape.get('name')!r} is missing a PMR asset pack material.")
 
@@ -688,10 +744,14 @@ def worker(argv):
     barrier_runs = ()
     marshal_posts = ()
     buildings = ()
+    trees = ()
+    sandtraps = ()
     if args.track:
         from pmr_marshal_posts import read_marshal_posts
         from pmr_stock_barriers import read_barrier_runs
         from pmr_stock_buildings import read_buildings
+        from pmr_stock_trees import read_tree_placements
+        from pmr_sandtraps import read_sandtraps
         from pmr_track_materials import TEST_TEXTURES, game_kerbs, material_signature, test_kerbs
 
         kerbs = test_kerbs(TEST_TEXTURES, require_files=False)
@@ -702,12 +762,18 @@ def worker(argv):
                            kerb.name for kerb in reversed(kerbs)}
         if args.collection == "track":
             barrier_runs = read_barrier_runs(bpy, args.game)
+            from pmr_fence import build_fence_runs
+
+            build_fence_runs(bpy, args.game, barrier_runs)
             marshal_posts = read_marshal_posts(bpy, args.game)
             buildings = read_buildings(bpy, args.game)
+            trees = read_tree_placements(bpy, args.game)
+            sandtraps = read_sandtraps(bpy)
     objects, images = preflight(bpy, args.collection, args.object, track=args.track, asset=args.asset, game=args.game,
                                 kerb_signatures=kerb_signatures)
     if args.output:
-        export_blender(bpy, args, objects, images, kerb_signatures, barrier_runs, marshal_posts, buildings)
+        export_blender(bpy, args, objects, images, kerb_signatures, barrier_runs, marshal_posts, buildings, trees,
+                       sandtraps)
 
 
 def run_blender(args, output=None):

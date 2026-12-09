@@ -14,8 +14,8 @@ import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from export_pmr_terrain import (
-    DEFAULT_GAME, MANAGED_LAYOUT, PROGRAM_FILES, convert_asset, definition_path, enable_terrain_cutout, find_scene_collection,
-    master_scene, terrain_simple_modifiers, write_xml, xml_root,
+    DEFAULT_GAME, MANAGED_LAYOUT, PROGRAM_FILES, SANDTRAP_COLLISION_SUFFIX, convert_asset, definition_path,
+    enable_terrain_cutout, find_scene_collection, master_scene, terrain_simple_modifiers, write_xml, xml_root,
 )
 from export_pmr_terrain import main as export_surface
 from pmr_i3d import find_directional_light, next_node_id
@@ -544,6 +544,22 @@ def verify_package(mod, game, guides):
         if (asphalt is None or len(road_tiles) != guides["road_collision_tiles"]
                 or any(tile.get("materialIds") != asphalt.get("materialId") for tile in road_tiles)):
             raise ValueError("The converted road collision must use road_csm on every road tile.")
+    if guides.get("sandtrap_count"):
+        relative = Path("terrain/track_surface/track_surface" + SANDTRAP_COLLISION_SUFFIX + ".i3d")
+        collision_path = master.parent / relative
+        if not collision_path.is_file():
+            raise ValueError("The build is missing the sand-trap collision I3D.")
+        collision = xml_root(collision_path)
+        shapes = collision.findall("Scene/TransformGroup/Shape")
+        if len(shapes) != guides["sandtrap_count"]:
+            raise ValueError("The build has the wrong number of sand-trap collision shapes.")
+
+        file_ids = {item.get("fileId") for item in root.findall("Files/File")
+                    if item.get("filename", "").replace("\\", "/").casefold() == relative.as_posix().casefold()}
+        csm = root.find(f"{MANAGED_LAYOUT}/TransformGroup[@name='csm']")
+        if not file_ids or csm is None or not any(item.get("referenceId") in file_ids
+                                                   for item in csm.findall("ReferenceNode")):
+            raise ValueError("The master I3D does not reference the sand-trap collision in its csm group.")
 
 
 def verify_assets(mod, game):
@@ -749,7 +765,11 @@ def main(argv):
             build_metadata(mod, metadata, guides, name, identity)
             use_dds_textures(master.parent)
             convert(master.parent / GROUND, converter, options["game"])
-            convert(master, converter, options["game"])
+            from pmr_stock_trees import without_tree_references
+
+            track_surface = master.parent / "terrain/track_surface/track_surface.i3d"
+            with without_tree_references(track_surface):
+                convert(master, converter, options["game"])
             if guides.get("grass"):
                 for asset in (GRASS_PLACEMENT, GRASS_GROUND):
                     result = convert_asset(master.parent / asset, converter, options["game"])
@@ -784,6 +804,9 @@ if __name__ == "__main__":
         report, collision = map(Path, sys.argv[sys.argv.index("--") + 2:])
         enable_terrain_cutout(bpy.context)
         guides = read_guides(bpy.context.scene)
+        from pmr_sandtraps import read_sandtraps
+
+        guides["sandtrap_count"] = len(read_sandtraps(bpy))
         write_collision(bpy, guides, collision)
         report.write_text(json.dumps(guides), encoding="utf-8")
     else:
