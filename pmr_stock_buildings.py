@@ -12,7 +12,12 @@ from pmr_marshal_posts import BOX_FACES, game_position
 
 
 BUILDING_GUIDE = "pmr_stock_building"
-PREVIEW_DIR = Path(__file__).resolve().parent / "PMR Track Materials" / "Building Previews"
+PREVIEW_DIR = (
+    Path(__file__).resolve().parent
+    / "PMR Track Asset Library"
+    / "References"
+    / "Building Previews"
+)
 GUIDE_COLOR = (0.47, 0.75, 1.0, 1.0)
 COLLISION_MATERIAL = "cwall_csm"
 

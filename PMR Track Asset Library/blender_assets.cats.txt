@@ -59,3 +59,9 @@ abdd6b60-4a14-5679-8892-164fd17ef543:Trackside Placement:Trackside Placement
 0aa61d7d-987e-5022-b28f-6c2de0a0c44a:Trackside Placement/Trees/Broadleaf:Broadleaf
 9c473b7f-40f8-5caf-8baa-84e2489d2c09:Trackside Placement/Trees/Conifers:Conifers
 7db02ee3-0cbf-5245-aa17-36bae1145c9c:Trackside Placement/Trees/Shrubs and Hedges:Shrubs and Hedges
+83bd5e11-379b-47c4-a76f-70d24e9a6602:Trackside Placement/Traffic Cones:Traffic Cones
+b2a359c8-c33b-4afb-9a33-5d1cc453c2a5:Trackside Placement/Advertising Banners:Advertising Banners
+d60d75ab-267e-48ef-837a-bd8d2d71ad67:Trackside Placement/Flags:Flags
+e10de635-2190-4b2f-b86e-107cc7e6512d:Track Tools/Kerb Tools:Kerb Tools
+c79d187d-5347-4658-8406-02f5354df2c5:Trackside Placement/Surface Marks/Skid Marks:Skid Marks
+2bb8b975-0837-4a1c-b8e5-e2677f1afac6:Trackside Placement/Surface Marks/Rubbering:Rubbering
