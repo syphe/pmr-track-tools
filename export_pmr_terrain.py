@@ -212,6 +212,30 @@ def material_images(material):
                 trees.append(node.node_tree)
 
 
+def is_brake_marker(obj):
+    return (type(obj.get("pmr_brake_marker_distance_m")) is int
+            and obj["pmr_brake_marker_distance_m"] > 0
+            and obj.get("pmr_brake_marker_style") in {"Black", "White"})
+
+
+def ensure_i3d_vertex_color(mesh):
+    if "vertexcolor" in mesh.color_attributes:
+        return
+    color = mesh.color_attributes.new(name="vertexcolor", type="BYTE_COLOR", domain="CORNER")
+    color.data.foreach_set("color", (0.0, 0.0, 0.0, 1.0) * len(mesh.loops))
+
+
+def uv_outside_track_bounds(mesh):
+    import numpy as np
+
+    for layer in mesh.uv_layers:
+        values = np.empty(len(layer.data) * 2, dtype=np.float32)
+        layer.data.foreach_get("uv", values)
+        if np.any(values < -32) or np.any(values > 32):
+            return True
+    return False
+
+
 def bake_strip_uvs(mesh):
     from pmr_track_materials import KERB_UV_PROPERTY, PAINT_UV_PROPERTY
 
@@ -236,9 +260,7 @@ def bake_strip_uvs(mesh):
         if name not in layers:
             layers.new(name=name, do_init=False)
             new_layers.append(name)
-    if "vertexcolor" not in mesh.color_attributes:
-        color = mesh.color_attributes.new(name="vertexcolor", type="BYTE_COLOR", domain="CORNER")
-        color.data.foreach_set("color", (0.0, 0.0, 0.0, 1.0) * len(mesh.loops))
+    ensure_i3d_vertex_color(mesh)
 
     primary_uv = layers["UVMap00"].uv
     new_uvs = [layers[name].uv for name in new_layers]
@@ -269,11 +291,52 @@ def write_bounded_face_uv(layer, loops, coordinates):
 
 
 def bake_track_meshes(bpy, objects, asset):
-    from pmr_track_materials import PAINT_UV_PROPERTY, TEXTURE_SLOTS, asset_surface, is_overlay_surface
+    import bmesh
+    from mathutils import Vector
+    from mathutils.bvhtree import BVHTree
+
+    from pmr_track_materials import (
+        GRID_MARKINGS_NAME, I3D_DECAL_LAYER_PROPERTY, PAINT_UV_PROPERTY, TEXTURE_SLOTS,
+        asset_surface, is_overlay_surface,
+    )
 
     view_layer = bpy.context.view_layer
     depsgraph = bpy.context.evaluated_depsgraph_get()
     baked = []
+    marking_surface = None
+    marking_ray_height = 0.0
+    marking_down = Vector((0, 0, -1))
+
+    def build_marking_surface():
+        vertices, triangles = [], []
+        start = 0
+        for collection_name in ("track", "pit"):
+            collection = find_scene_collection(bpy.context.scene, collection_name)
+            if collection is None:
+                continue
+            for road in collection.all_objects:
+                if road.type not in {"CURVE", "MESH"} or not road.visible_get():
+                    continue
+                evaluated_road = road.evaluated_get(depsgraph)
+                road_mesh = evaluated_road.to_mesh(depsgraph=depsgraph)
+                try:
+                    if not road_mesh.polygons:
+                        continue
+                    vertices.extend(evaluated_road.matrix_world @ vertex.co for vertex in road_mesh.vertices)
+                    road_mesh.calc_loop_triangles()
+                    triangles.extend(
+                        tuple(index + start for index in triangle.vertices)
+                        for triangle in road_mesh.loop_triangles
+                    )
+                    start += len(road_mesh.vertices)
+                finally:
+                    evaluated_road.to_mesh_clear()
+        if not vertices or not triangles:
+            raise ValueError("Grid markings need evaluated track or pit surfaces to conform to.")
+        return BVHTree.FromPolygons(vertices, triangles, all_triangles=True), max(
+            vertex.z for vertex in vertices
+        ) + 100
+
     for source in objects:
         if source.type not in {"CURVE", "MESH"}:
             raise ValueError(f"{source.name!r} is a {source.type}. Use a mesh or a Track Tools curve that generates a mesh.")
@@ -286,6 +349,40 @@ def bake_track_meshes(bpy, objects, asset):
             raise ValueError(f"Could not bake the evaluated track object {source.name!r}: {error}") from error
         if not mesh.polygons:
             raise ValueError(f"{source.name!r} has no mesh faces after its modifiers.")
+        used_materials = [mesh.materials[index] if index < len(mesh.materials) else None
+                          for index in {face.material_index for face in mesh.polygons}]
+        grid_materials = [
+            material is not None and asset_surface(
+                material.get("customShader"), material.get("customShaderVariation"),
+                [material.get(f"customTexture_{slot}") for slot in TEXTURE_SLOTS],
+            ) == GRID_MARKINGS_NAME
+            for material in used_materials
+        ]
+        if any(grid_materials):
+            if not all(grid_materials):
+                raise ValueError(f"{source.name!r} mixes grid-marking and non-marking materials; split it before export.")
+            if marking_surface is None:
+                marking_surface, marking_ray_height = build_marking_surface()
+            bm = bmesh.new()
+            try:
+                bm.from_mesh(mesh)
+                bmesh.ops.subdivide_edges(
+                    bm, edges=list(bm.edges), cuts=16, use_grid_fill=True,
+                )
+                bm.to_mesh(mesh)
+            finally:
+                bm.free()
+            inverse = evaluated.matrix_world.inverted()
+            for vertex in mesh.vertices:
+                world = evaluated.matrix_world @ vertex.co
+                hit, *_ = marking_surface.ray_cast(
+                    Vector((world.x, world.y, marking_ray_height)), marking_down
+                )
+                if hit is None:
+                    raise ValueError(f"{source.name!r} extends beyond the evaluated track and pit surfaces.")
+                vertex.co = inverse @ Vector((world.x, world.y, hit.z + 0.01))
+            mesh.update()
+            ensure_i3d_vertex_color(mesh)
         bake_strip_uvs(mesh)
         baked.append((source.name, mesh, evaluated.matrix_world.copy()))
 
@@ -299,14 +396,38 @@ def bake_track_meshes(bpy, objects, asset):
         scene.objects.link(obj)
         obj.parent = group
         obj.matrix_world = matrix
+        source = bpy.data.objects[name]
+        if is_brake_marker(source):
+            obj["pmr_brake_marker_distance_m"] = source["pmr_brake_marker_distance_m"]
+            obj["pmr_brake_marker_style"] = source["pmr_brake_marker_style"]
         used_materials = [mesh.materials[index] if index < len(mesh.materials) else None
                           for index in {face.material_index for face in mesh.polygons}]
-        if all(mat and (
-            PAINT_UV_PROPERTY in mat or is_overlay_surface(asset_surface(
-                mat.get("customShader"), mat.get("customShaderVariation"),
-                [mat.get(f"customTexture_{slot}") for slot in TEXTURE_SLOTS],
-            ))
-        ) for mat in used_materials):
+        material_surfaces = [
+            asset_surface(
+                material.get("customShader"), material.get("customShaderVariation"),
+                [material.get(f"customTexture_{slot}") for slot in TEXTURE_SLOTS],
+            ) if material else None
+            for material in used_materials
+        ]
+        source_decal_layer = source.get(I3D_DECAL_LAYER_PROPERTY)
+        material_decal_layers = {
+            material[I3D_DECAL_LAYER_PROPERTY]
+            for material in used_materials
+            if material is not None and I3D_DECAL_LAYER_PROPERTY in material
+        }
+        if len(material_decal_layers) > 1:
+            raise ValueError(f"{source.name!r} uses materials with conflicting decal layers.")
+        material_decal_layer = next(iter(material_decal_layers), None)
+        if (source_decal_layer is not None and material_decal_layer is not None
+                and source_decal_layer != material_decal_layer):
+            raise ValueError(f"{source.name!r} has conflicting object and material decal layers.")
+        decal_layer = source_decal_layer if source_decal_layer is not None else material_decal_layer
+        if decal_layer is not None:
+            if type(decal_layer) is not int or not 0 <= decal_layer <= 9:
+                raise ValueError(f"{source.name!r} needs an integer I3D decal layer between 0 and 9.")
+            obj[I3D_DECAL_LAYER_PROPERTY] = decal_layer
+        if all(mat and (PAINT_UV_PROPERTY in mat or is_overlay_surface(surface))
+               for mat, surface in zip(used_materials, material_surfaces)):
             obj["I3D_castsShadows"] = False
         objects.append(obj)
     view_layer.update()
@@ -388,10 +509,10 @@ def preflight(bpy, collection, names, *, track=False, asset="track_surface", gam
             if not mesh.polygons:
                 errors.append(f"{obj.name!r} has no faces after modifiers.")
                 continue
-            if not mesh.uv_layers:
+            brake_marker = track and is_brake_marker(obj)
+            if not mesh.uv_layers and not brake_marker:
                 errors.append(f"{obj.name!r} has no UV map after modifiers.")
-            if track and any(not -32 <= axis <= 32 for layer in mesh.uv_layers
-                             for corner in layer.data for axis in corner.uv):
+            if track and not brake_marker and uv_outside_track_bounds(mesh):
                 errors.append(f"{obj.name!r} has UV coordinates outside [-32, 32]. Apply a PMR track asset to prepare its UVs.")
             slots = evaluated.material_slots
             used_slots = {poly.material_index for poly in mesh.polygons}
@@ -402,6 +523,14 @@ def preflight(bpy, collection, names, *, track=False, asset="track_surface", gam
                     continue
                 material = slots[index].material
                 if track:
+                    if brake_marker:
+                        custom_textures = [material[key] for key in material.keys()
+                                           if key.startswith("customTexture_") and material[key]]
+                        if (not material.name.startswith("PMR Brake Marker ")
+                                or material.get("customShader") or custom_textures or any(material_images(material))):
+                            errors.append(f"{obj.name!r} must use its solid-color PMR Brake Marker materials.")
+                            continue
+                        continue
                     maps = [material.get(f"customTexture_{slot}") for slot in TEXTURE_SLOTS]
                     surface = asset_surface(material.get("customShader"), material.get("customShaderVariation"),
                                             maps, kerb_signatures)
@@ -438,7 +567,7 @@ def preflight(bpy, collection, names, *, track=False, asset="track_surface", gam
                     color = mesh.color_attributes.get("vertexcolor")
                     if color is None or color.domain != "CORNER" or color.data_type != "BYTE_COLOR":
                         errors.append(f"{obj.name!r} uses str4_terrainShader and needs a Face Corner, Byte Color attribute named vertexcolor.")
-            if not textures:
+            if not textures and not brake_marker:
                 errors.append(f"{obj.name!r} has no image textures on its assigned materials.")
             print(f"{kind} mesh {obj.name!r} ({len(mesh.polygons):,} faces, {len(used_slots)} material slots)", flush=True)
             if max(obj.dimensions) > 200:
@@ -656,6 +785,7 @@ def validate_exported_track(root, objects, kerb_signatures=None):
     shapes = scene.findall(".//Shape")
     if len(scene) != 1 or {shape.get("name") for shape in shapes} != {obj.name for obj in objects}:
         raise ValueError("The track I3D needs all selected surfaces under a single scene root.")
+    brake_markers = {obj.name for obj in objects if is_brake_marker(obj)}
     files = {entry.get("fileId"): entry.get("filename") for entry in root.findall("Files/File")}
     materials = {entry.get("materialId"): entry for entry in root.findall("Materials/Material")}
     for shape in shapes:
@@ -678,6 +808,9 @@ def validate_exported_track(root, objects, kerb_signatures=None):
                     ):
                         raise ValueError(f"The converted wire mesh on {shape.get('name')!r} lost its two-sided alpha cutout.")
                 if fence:
+                    continue
+                if (shape.get("name") in brake_markers and material.get("diffuseColor")
+                        and not material.get("customShaderId")):
                     continue
             raise ValueError(f"The converted track shape {shape.get('name')!r} is missing a PMR asset pack material.")
 

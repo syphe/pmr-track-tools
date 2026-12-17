@@ -48,6 +48,9 @@ f0c5531a-5978-5b54-9267-8fcf99a97da7:Surface Materials/Kerbs/Test Track:Test Tra
 52de39a0-2b04-5048-8c75-e4558de7dc79:Surface Materials/Kerbs/Zolder:Zolder
 769040c4-c41f-5611-9f8f-283e911d3fb2:Surface Materials/Road Markings:Road Markings
 abdd6b60-4a14-5679-8892-164fd17ef543:Trackside Placement:Trackside Placement
+6b948d0c-6b4a-5cf9-83df-e7727999d570:Trackside Placement/Brake Markers:Brake Markers
+96c1e912-e144-50af-9285-0bf5a11c8243:Trackside Placement/Brake Markers/Black Boards:Black Boards
+6c2b2777-1f81-5a54-bc49-f08141695075:Trackside Placement/Brake Markers/White Boards:White Boards
 3f1aae2f-030b-5f42-9c2d-0a17d8572fa0:Trackside Placement/Fences:Fences
 80c69e6a-7a5b-5c6e-8dcd-441dcca1ab91:Trackside Placement/Paddock Buildings:Paddock Buildings
 8c82c572-8e28-56d5-a4b7-eb4fa113ea4c:Trackside Placement/Sand Traps:Sand Traps

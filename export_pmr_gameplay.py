@@ -34,6 +34,8 @@ SIDES = ("centre_spline", "left_spline", "right_spline")
 GROUND = "csm/preview_ground.i3d"
 EDITOR_BUILD_MARKER = ".pmr-build-output"
 GAME_LAYOUT = "Scene/TransformGroup[@name='game_data']/TransformGroup[@name='layouts']/TransformGroup[@name='default']"
+CONCRETE_COLLISION_PROPERTY = "PMR_collision_surface"
+CONCRETE_COLLISION_VALUE = "concrete"
 
 
 def game_position(point):
@@ -154,14 +156,16 @@ def write_collision(bpy, guides, destination):
     scene = bpy.context.scene
     depsgraph = bpy.context.evaluated_depsgraph_get()
 
-    def geometry(name, *, collect_grass=False):
-        group = find_scene_collection(scene, name)
-        if not group:
-            raise ValueError(f"Missing {name!r} collection for ground collision.")
+    def geometry(name, *, collect_grass=False, objects=None):
+        if objects is None:
+            group = find_scene_collection(scene, name)
+            if not group:
+                raise ValueError(f"Missing {name!r} collection for ground collision.")
+            objects = group.all_objects
         vertices, triangles = [], []
         weights, grass_faces = [], []
         start = 0
-        for obj in group.all_objects:
+        for obj in objects:
             if obj.type not in {"MESH", "CURVE"} or not obj.visible_get():
                 continue
             source = obj.evaluated_get(depsgraph)
@@ -169,9 +173,15 @@ def write_collision(bpy, guides, destination):
             try:
                 if not mesh.polygons:
                     continue
-                verts = np.asarray([source.matrix_world @ v.co for v in mesh.vertices])
+                # Read Blender's mesh buffers in bulk; per-vertex Python access dominates
+                # collision generation on dense terrain meshes.
+                verts = np.empty((len(mesh.vertices), 3), dtype=np.float32)
+                mesh.vertices.foreach_get("co", verts.ravel())
+                matrix = np.asarray(source.matrix_world, dtype=np.float64)
+                verts = verts.astype(np.float64) @ matrix[:3, :3].T + matrix[:3, 3]
                 mesh.calc_loop_triangles()
-                faces = np.asarray([tuple(t.vertices) for t in mesh.loop_triangles], dtype=np.int32)
+                faces = np.empty((len(mesh.loop_triangles), 3), dtype=np.int32)
+                mesh.loop_triangles.foreach_get("vertices", faces.ravel())
                 vertices.append(verts)
                 triangles.append(faces + start)
                 if collect_grass:
@@ -191,12 +201,20 @@ def write_collision(bpy, guides, destination):
             return *combined, np.concatenate(weights), np.asarray(grass_faces, dtype=bool)
         return combined
 
+    cut_collection = find_scene_collection(scene, "terrain_cut")
+    concrete_objects = [
+        obj for obj in cut_collection.all_objects
+        if obj.get(CONCRETE_COLLISION_PROPERTY) == CONCRETE_COLLISION_VALUE
+    ] if cut_collection else []
     terrain_collection = find_scene_collection(scene, "terrain")
     painted = terrain_collection is not None and any(
         obj.type == "MESH" and obj.visible_get() and obj.vertex_groups.get(DENSITY_GROUP) is not None
         for obj in terrain_collection.all_objects)
     land, triangles, *grass = geometry("terrain", collect_grass=painted)
     road, road_triangles = geometry("track")
+    if concrete_objects:
+        concrete_vertices, concrete_triangles = geometry("concrete collision", objects=concrete_objects)
+        concrete_centres = concrete_vertices[concrete_triangles].mean(axis=1)
     terrain = BVHTree.FromPolygons(land.tolist(), triangles.tolist(), all_triangles=True)
     main_road = BVHTree.FromPolygons(road.tolist(), road_triangles.tolist(), all_triangles=True)
     asphalt = main_road
@@ -307,6 +325,9 @@ def write_collision(bpy, guides, destination):
     if conformed:
         road_kinds = np.full(len(road_triangles), 2, dtype=np.int8)
         surfaces.append(("road", road, road_triangles, road_kinds, road_centres))
+    if concrete_objects:
+        concrete_kinds = np.full(len(concrete_triangles), 3, dtype=np.int8)
+        surfaces.append(("concrete", concrete_vertices, concrete_triangles, concrete_kinds, concrete_centres))
     for name, vertices, faces, face_kinds, face_centres in surfaces:
         tiles = np.floor(face_centres[:, :2] / 150).astype(int)
         for tile in np.unique(tiles, axis=0):
@@ -317,6 +338,10 @@ def write_collision(bpy, guides, destination):
     guides["bounds"] = [land.min(axis=0).tolist(), land.max(axis=0).tolist()]
     if conformed:
         guides["road_collision_tiles"] = sum(shape.get("name").startswith("road_") for shape in scene_node)
+    if concrete_objects:
+        guides["concrete_collision_tiles"] = sum(
+            shape.get("name").startswith("concrete_") for shape in scene_node
+        )
     if painted:
         weights, grass_faces = grass
         grass_faces &= (kinds != 3) & weights[triangles].any(axis=1)
@@ -544,6 +569,15 @@ def verify_package(mod, game, guides):
         if (asphalt is None or len(road_tiles) != guides["road_collision_tiles"]
                 or any(tile.get("materialIds") != asphalt.get("materialId") for tile in road_tiles)):
             raise ValueError("The converted road collision must use road_csm on every road tile.")
+    if "concrete_collision_tiles" in guides:
+        collision = xml_root(master.parent / GROUND)
+        concrete = collision.find("Materials/Material[@name='concs_csm']")
+        concrete_tiles = [
+            tile for tile in collision.findall("Scene//Shape") if tile.get("name", "").startswith("concrete_")
+        ]
+        if (concrete is None or len(concrete_tiles) != guides["concrete_collision_tiles"]
+                or any(tile.get("materialIds") != concrete.get("materialId") for tile in concrete_tiles)):
+            raise ValueError("The converted concrete collision must use concs_csm on every concrete tile.")
     if guides.get("sandtrap_count"):
         relative = Path("terrain/track_surface/track_surface" + SANDTRAP_COLLISION_SUFFIX + ".i3d")
         collision_path = master.parent / relative

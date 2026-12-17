@@ -2,6 +2,7 @@
 
 import argparse
 from array import array
+from math import cos, pi, sin
 from pathlib import Path
 import sys
 from uuid import UUID, uuid5
@@ -13,8 +14,8 @@ TRACKS = Path(__file__).resolve().parent
 sys.path.insert(0, str(TRACKS))
 from pmr_track_materials import (
     DEFAULT_GAME, GRID_MARKINGS_NAME, GRID_MARKINGS_TEXTURES, KERB_UV_PROPERTY, PAINT_MAPPINGS, PAINT_NAME,
-    PAINT_SHADER, PAINT_TEXTURES, PAINT_UV, PAINT_UV_PROPERTY, SHADER, SHADER_MAPPINGS, SURFACES,
-    TEST_TEXTURES, TEXTURE_SLOTS, game_kerbs, kerb_texture_files, test_kerbs,
+    I3D_DECAL_LAYER_PROPERTY, MARKING_DECAL_LAYER, PAINT_SHADER, PAINT_TEXTURES, PAINT_UV, PAINT_UV_PROPERTY,
+    SHADER, SHADER_MAPPINGS, SURFACES, TEST_TEXTURES, TEXTURE_SLOTS, game_kerbs, kerb_texture_files, test_kerbs,
 )
 from pmr_kerb_index import write_kerb_index
 from pmr_fence import (
@@ -40,6 +41,7 @@ MARSHAL_GUIDES = "Trackside Placement"
 FENCES = MARSHAL_GUIDES + "/Fences"
 TREE_GUIDES = MARSHAL_GUIDES + "/Trees"
 SANDTRAPS = MARSHAL_GUIDES + "/Sand Traps"
+BRAKE_MARKERS = MARSHAL_GUIDES + "/Brake Markers"
 
 def add_node(tree, node_type, label, x, y):
     node = tree.nodes.new(node_type)
@@ -148,6 +150,7 @@ def build_material(surface, paths, metres, *, catalog=MATERIALS, note="", strip_
     tree.links.new(normal_color, normal_map.inputs["Color"])
     tree.links.new(normal_map.outputs["Normal"], shader.inputs["Normal"])
     if paint:
+        material[I3D_DECAL_LAYER_PROPERTY] = MARKING_DECAL_LAYER
         material.surface_render_method = "BLENDED"
         material.use_backface_culling = True
         material["customParameter_use_alpha_from_albedo"] = "1"
@@ -357,6 +360,7 @@ def build_grid_markings(test_textures):
         mesh.materials.append(material)
         obj = bpy.data.objects.new(name, mesh)
         bpy.context.scene.collection.objects.link(obj)
+        obj[I3D_DECAL_LAYER_PROPERTY] = MARKING_DECAL_LAYER
         obj.display_type = "TEXTURED"
         mark_asset(obj, PAINT_MATERIALS, description, "Road Marking")
         set_previews(marking_thumbnail(albedo, (u0, u1, v0, v1)), (obj,))
@@ -912,6 +916,261 @@ def build_sandtrap_asset(gravel, gravel_modifier):
     return obj
 
 
+def brake_marker_material(name, color, metallic=0.0, roughness=0.55):
+    material = bpy.data.materials.new(name)
+    material.diffuse_color = color
+    material.use_nodes = True
+    shader = material.node_tree.nodes.get("Principled BSDF")
+    shader.inputs["Base Color"].default_value = color
+    shader.inputs["Metallic"].default_value = metallic
+    shader.inputs["Roughness"].default_value = roughness
+    return material
+
+
+def build_brake_marker(distance, style, materials):
+    from mathutils import Vector
+
+    vertices = []
+    faces = []
+    material_indices = []
+    smooth_faces = []
+
+    def add_box(center, dimensions, material_index):
+        x, y, z = center
+        width, depth, height = dimensions
+        start = len(vertices)
+        vertices.extend((
+            (x - width / 2, y - depth / 2, z - height / 2),
+            (x + width / 2, y - depth / 2, z - height / 2),
+            (x + width / 2, y + depth / 2, z - height / 2),
+            (x - width / 2, y + depth / 2, z - height / 2),
+            (x - width / 2, y - depth / 2, z + height / 2),
+            (x + width / 2, y - depth / 2, z + height / 2),
+            (x + width / 2, y + depth / 2, z + height / 2),
+            (x - width / 2, y + depth / 2, z + height / 2),
+        ))
+        faces.extend(tuple(start + index for index in face) for face in (
+            (0, 3, 2, 1), (4, 5, 6, 7), (0, 1, 5, 4),
+            (1, 2, 6, 5), (2, 3, 7, 6), (3, 0, 4, 7),
+        ))
+        material_indices.extend((material_index,) * 6)
+        smooth_faces.extend((False,) * 6)
+
+    def add_tube(start_point, end_point, radius, material_index, sides=12):
+        start, end = Vector(start_point), Vector(end_point)
+        direction = (end - start).normalized()
+        reference = Vector((0, 1, 0)) if abs(direction.y) < 0.9 else Vector((1, 0, 0))
+        across = direction.cross(reference).normalized()
+        around = direction.cross(across).normalized()
+        first = len(vertices)
+        for center in (start, end):
+            for side in range(sides):
+                angle = 2 * pi * side / sides
+                point = center + radius * (across * cos(angle) + around * sin(angle))
+                vertices.append(tuple(point))
+        faces.append(tuple(first + side for side in reversed(range(sides))))
+        material_indices.append(material_index)
+        smooth_faces.append(False)
+        faces.append(tuple(first + sides + side for side in range(sides)))
+        material_indices.append(material_index)
+        smooth_faces.append(False)
+        for side in range(sides):
+            following = (side + 1) % sides
+            faces.append((first + side, first + following, first + sides + following, first + sides + side))
+            material_indices.append(material_index)
+            smooth_faces.append(True)
+
+    frame_index, face_index, digit_index, steel_index = range(4)
+    add_box((0, 0, 1.16), (0.86, 0.06, 0.74), frame_index)
+    add_box((0, -0.036, 1.16), (0.78, 0.014, 0.66), face_index)
+
+    for x in (-0.32, 0.32):
+        add_tube((x, 0.075, 0.04), (x, 0.075, 1.55), 0.022, steel_index)
+        add_box((x, 0.07, 0.035), (0.085, 0.48, 0.05), steel_index)
+        add_tube((x, 0.085, 0.83), (0, 0.12, 0.15), 0.016, steel_index)
+    add_box((0, 0.105, 0.68), (0.66, 0.035, 0.045), steel_index)
+
+    text_curve = bpy.data.curves.new(f"Brake Marker {distance} Text", "FONT")
+    text_curve.body = str(distance)
+    text_curve.size = 0.43
+    text_curve.align_x = "CENTER"
+    text_curve.align_y = "CENTER"
+    text_curve.extrude = 0.002
+    text_curve.materials.append(materials[digit_index])
+    text_obj = bpy.data.objects.new(text_curve.name, text_curve)
+    bpy.context.scene.collection.objects.link(text_obj)
+    text_obj.rotation_euler.x = pi / 2
+    text_obj.location = (0, -0.045, 1.16)
+    bpy.context.view_layer.update()
+    evaluated = text_obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
+    text_mesh = evaluated.to_mesh()
+    try:
+        first = len(vertices)
+        vertices.extend(tuple(text_obj.matrix_world @ vertex.co) for vertex in text_mesh.vertices)
+        for polygon in text_mesh.polygons:
+            faces.append(tuple(first + index for index in polygon.vertices))
+            material_indices.append(digit_index)
+            smooth_faces.append(False)
+    finally:
+        evaluated.to_mesh_clear()
+        bpy.data.objects.remove(text_obj, do_unlink=True)
+        bpy.data.curves.remove(text_curve)
+
+    mesh = bpy.data.meshes.new(f"PMR {style} Brake Marker {distance} m Mesh")
+    mesh.from_pydata(vertices, [], faces)
+    for material in materials:
+        mesh.materials.append(material)
+    for polygon, material_index, smooth in zip(mesh.polygons, material_indices, smooth_faces):
+        polygon.material_index = material_index
+        polygon.use_smooth = smooth
+    mesh.update()
+
+    name = f"PMR Brake Marker {style} {distance} m"
+    obj = bpy.data.objects.new(name, mesh)
+    bpy.context.scene.collection.objects.link(obj)
+    obj["pmr_brake_marker_distance_m"] = distance
+    obj["pmr_brake_marker_style"] = style
+    bevel = obj.modifiers.new("Soft metal and panel edges", "BEVEL")
+    bevel.width = 0.006
+    bevel.segments = 2
+    mark_asset(
+        obj,
+        f"{BRAKE_MARKERS}/{style} Boards",
+        f"Ground-level {style.lower()} PMR-style {distance} m braking marker. "
+        "The front faces local -Y; rotate around Z to orient it beside the track.",
+        f"{style} Brake Marker",
+    )
+    return obj
+
+
+def render_brake_marker_preview(obj):
+    from mathutils import Vector
+    from tempfile import NamedTemporaryFile
+
+    scene = bpy.context.scene
+    old_world = scene.world
+    old_camera = scene.camera
+    old_hidden = [(item, item.hide_render) for item in scene.objects]
+    old_settings = (
+        scene.render.engine,
+        scene.render.resolution_x,
+        scene.render.resolution_y,
+        scene.render.resolution_percentage,
+        scene.render.film_transparent,
+        scene.render.image_settings.file_format,
+        scene.render.image_settings.color_mode,
+        scene.render.filepath,
+        scene.render.use_file_extension,
+        scene.view_settings.view_transform,
+    )
+    helper_objects = []
+    preview_world = bpy.data.worlds.new("Brake Marker Preview World")
+    preview_image = None
+    with NamedTemporaryFile(suffix=".png", delete=False) as temporary:
+        preview_path = Path(temporary.name)
+    preview_path.unlink()
+    try:
+        for item, _hidden in old_hidden:
+            item.hide_render = True
+        obj.hide_render = False
+
+        scene.render.engine = "CYCLES"
+        scene.cycles.samples = 24
+        scene.cycles.use_denoising = True
+        scene.render.resolution_x = scene.render.resolution_y = 128
+        scene.render.resolution_percentage = 100
+        scene.render.film_transparent = True
+        scene.render.image_settings.file_format = "PNG"
+        scene.render.image_settings.color_mode = "RGBA"
+        scene.render.filepath = str(preview_path)
+        scene.view_settings.view_transform = "AgX"
+        preview_world.use_nodes = True
+        preview_world.node_tree.nodes["Background"].inputs[0].default_value = (0.32, 0.38, 0.45, 1)
+        preview_world.node_tree.nodes["Background"].inputs[1].default_value = 0.35
+        scene.world = preview_world
+
+        camera_data = bpy.data.cameras.new("Brake Marker Preview Camera")
+        camera_data.type = "ORTHO"
+        camera_data.ortho_scale = 2.0
+        camera = bpy.data.objects.new(camera_data.name, camera_data)
+        scene.collection.objects.link(camera)
+        helper_objects.append(camera)
+        camera.location = (2.05, -3.8, 2.1)
+        camera.rotation_euler = (Vector((0, 0, 0.83)) - camera.location).to_track_quat("-Z", "Y").to_euler()
+        scene.camera = camera
+
+        for name, location, energy, size in (
+            ("Brake Marker Key", (1.0, -2.5, 3.2), 360, 3.0),
+            ("Brake Marker Fill", (-2.0, -1.0, 1.8), 180, 2.5),
+        ):
+            light_data = bpy.data.lights.new(name, "AREA")
+            light_data.energy = energy
+            light_data.shape = "DISK"
+            light_data.size = size
+            light = bpy.data.objects.new(name, light_data)
+            scene.collection.objects.link(light)
+            helper_objects.append(light)
+            light.location = location
+            light.rotation_euler = (Vector((0, 0, 0.9)) - light.location).to_track_quat("-Z", "Y").to_euler()
+
+        bpy.ops.render.render(write_still=True)
+        preview_image = bpy.data.images.load(str(preview_path), check_existing=False)
+        pixels = array("f", [0]) * (128 * 128 * 4)
+        preview_image.pixels.foreach_get(pixels)
+        set_previews(list(pixels), (obj,))
+    finally:
+        if preview_image is not None:
+            bpy.data.images.remove(preview_image)
+        scene.camera = old_camera
+        scene.world = old_world
+        for item, hidden in old_hidden:
+            if item.name in bpy.data.objects:
+                item.hide_render = hidden
+        for helper in helper_objects:
+            data = helper.data
+            bpy.data.objects.remove(helper, do_unlink=True)
+            if isinstance(data, bpy.types.Camera):
+                bpy.data.cameras.remove(data)
+            elif isinstance(data, bpy.types.Light):
+                bpy.data.lights.remove(data)
+        if preview_world.users == 0:
+            bpy.data.worlds.remove(preview_world)
+        try:
+            preview_path.unlink()
+        except FileNotFoundError:
+            pass
+        (scene.render.engine, scene.render.resolution_x, scene.render.resolution_y,
+         scene.render.resolution_percentage, scene.render.film_transparent,
+         scene.render.image_settings.file_format, scene.render.image_settings.color_mode,
+         scene.render.filepath, scene.render.use_file_extension,
+         scene.view_settings.view_transform) = old_settings
+
+
+def build_brake_marker_assets():
+    steel = brake_marker_material("PMR Brake Marker Galvanized Steel", (0.28, 0.32, 0.35, 1), 0.72, 0.32)
+    styles = {
+        "White": (
+            brake_marker_material("PMR Brake Marker White Frame", (0.78, 0.8, 0.78, 1), 0.18, 0.42),
+            brake_marker_material("PMR Brake Marker White Face", (0.94, 0.94, 0.9, 1), 0.0, 0.58),
+            brake_marker_material("PMR Brake Marker Black Numerals", (0.018, 0.024, 0.03, 1), 0.0, 0.48),
+        ),
+        "Black": (
+            brake_marker_material("PMR Brake Marker Black Frame", (0.035, 0.045, 0.055, 1), 0.12, 0.42),
+            brake_marker_material("PMR Brake Marker Black Face", (0.025, 0.032, 0.04, 1), 0.0, 0.58),
+            brake_marker_material("PMR Brake Marker White Numerals", (0.94, 0.95, 0.92, 1), 0.0, 0.48),
+        ),
+    }
+    catalogs = {BRAKE_MARKERS}
+    for style, (frame, face, digits) in styles.items():
+        catalog = f"{BRAKE_MARKERS}/{style} Boards"
+        materials = (frame, face, digits, steel)
+        catalogs.add(catalog)
+        for distance in (50, 100, 150, 200, 300, 400):
+            obj = build_brake_marker(distance, style, materials)
+            render_brake_marker_preview(obj)
+    return catalogs
+
+
 def main(argv):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--textures", type=Path, default=TEST_TEXTURES,
@@ -955,6 +1214,7 @@ def main(argv):
     catalogs = {MATERIALS, CURVES, KERB_MATERIALS, KERB_CURVES, BARRIER_GUIDES, MARSHAL_GUIDES, PAINT_MATERIALS, FENCES}
     catalogs.update(build_building_guides(game, args.building_previews))
     catalogs.update(build_tree_guides(game))
+    catalogs.update(build_brake_marker_assets())
     if gravel_modifier is None:
         raise ValueError("The Gravel PMR modifier is required for the sand-trap asset.")
     build_sandtrap_asset(bpy.data.materials["PMR Gravel"], gravel_modifier)
