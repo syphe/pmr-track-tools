@@ -489,7 +489,9 @@ def preflight(bpy, collection, names, *, track=False, asset="track_surface", gam
                 if extra:
                     objects.extend(obj for obj in extra.all_objects if obj.type not in ignored_types)
             objects = list(dict.fromkeys(objects))
-    objects = [obj for obj in objects if not any(obj.get(key) for key in (MARSHAL_GUIDE, BUILDING_GUIDE, TREE_GUIDE))]
+    from pmr_stock_barriers import FENCE_GUIDE
+
+    objects = [obj for obj in objects if not any(obj.get(key) for key in (MARSHAL_GUIDE, BUILDING_GUIDE, TREE_GUIDE, FENCE_GUIDE))]
     if not objects:
         if track:
             raise ValueError(f"Collection {collection!r} contains no track objects.")
@@ -559,6 +561,13 @@ def preflight(bpy, collection, names, *, track=False, asset="track_surface", gam
                         surface = fence_surface(material.get("customShader"), maps)
                         if surface:
                             expected_mappings = FENCE_MAPPINGS
+                    if not surface:
+                        from pmr_armco import ARMCO_MAPPINGS, ARMCO_SLOTS, armco_surface
+
+                        maps = [material.get(f"customTexture_{slot}") for slot in ARMCO_SLOTS]
+                        surface = armco_surface(material.get("customShader"), maps)
+                        if surface:
+                            expected_mappings = ARMCO_MAPPINGS
                     mappings = material.get("customMappings")
                     if (not surface or not isinstance(mappings, str)
                             or mappings.replace("\\", "/").casefold() != expected_mappings.casefold()):
@@ -752,14 +761,16 @@ def export_blender(bpy, args, objects, images, kerb_signatures=None, barrier_run
         )
 
         validate_barrier_references(converted, barrier_runs)
-        collision = args.output.with_name(f"{args.output.stem}{BARRIER_COLLISION_SUFFIX}.i3d")
-        write_xml(barrier_collision_scene(collision.stem, barrier_runs), collision)
-        validate_barrier_collision(convert_asset(collision, converter, args.game), barrier_runs)
-        print(f"Exported {sum(len(run.joints) - 1 for run in barrier_runs)} stock barrier modules "
-              f"with static collision across {len(barrier_runs)} run(s).", flush=True)
-        fence_bays = sum(len(run.joints) - 1 for run in barrier_runs if run.fenced)
+        collision_runs = [run for run in barrier_runs if run.stock.collision_material]
+        if collision_runs:
+            collision = args.output.with_name(f"{args.output.stem}{BARRIER_COLLISION_SUFFIX}.i3d")
+            write_xml(barrier_collision_scene(collision.stem, collision_runs), collision)
+            validate_barrier_collision(convert_asset(collision, converter, args.game), collision_runs)
+            print(f"Exported {sum(len(run.joints) - 1 for run in collision_runs)} stock barrier modules "
+                  f"with static collision across {len(collision_runs)} run(s).", flush=True)
+        fence_bays = sum(len(run.joints) - 1 for run in barrier_runs if run.fenced or run.fence_only)
         if fence_bays:
-            print(f"Exported {fence_bays} PMR chain-link fence panel(s) on fenced barrier runs.", flush=True)
+            print(f"Exported {fence_bays} PMR chain-link fence panel(s) across curve-based fence runs.", flush=True)
     if marshal_posts:
         validate_marshal_references(converted, marshal_posts)
         collision = args.output.with_name(f"{args.output.stem}{MARSHAL_COLLISION_SUFFIX}.i3d")
@@ -926,9 +937,11 @@ def worker(argv):
                            kerb.name for kerb in reversed(kerbs)}
         if args.collection == "track":
             barrier_runs = read_barrier_runs(bpy, args.game)
+            from pmr_armco import build_armco_runs
             from pmr_fence import build_fence_runs
 
             build_fence_runs(bpy, args.game, barrier_runs)
+            build_armco_runs(bpy, args.game, barrier_runs)
             marshal_posts = read_marshal_posts(bpy, args.game)
             buildings = read_buildings(bpy, args.game)
             trees = read_tree_placements(bpy, args.game)

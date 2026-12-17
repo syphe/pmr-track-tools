@@ -9,6 +9,8 @@ from pmr_i3d import next_node_id, static_collision_scene, validate_static_collis
 
 STOCK_MODEL = "pmr_stock_i3d"
 FENCED_GUIDE = "pmr_fenced_concrete_barrier"
+ARMCO_GUIDE = "pmr_armco_barrier"
+FENCE_GUIDE = "pmr_chain_link_fence"
 FOOTPRINT_INDEX = "pmr_barrier_footprint_index"
 PREVIEW_U = "pmr_barrier_preview_u"
 PREVIEW_V = "pmr_barrier_preview_v"
@@ -43,6 +45,18 @@ STOCK_BARRIERS = (
                  (0.97, 0.75, 0.35, 1.0), "twall_csm"),
 )
 
+ARMCO_BARRIER = StockBarrier(
+    "Armco", "",
+    (0.0, 0.0, -0.075), (4.0, 1.0364, 0.075),
+    (0.68, 0.71, 0.75, 1.0), "grdr_csm",
+)
+
+CHAIN_LINK_FENCE = StockBarrier(
+    "Chain-Link Fence", "",
+    (0.0, 0.0, -0.035), (3.0, 1.8, 0.035),
+    (0.55, 0.61, 0.59, 1.0), "",
+)
+
 
 @dataclass(frozen=True)
 class BarrierRun:
@@ -51,6 +65,8 @@ class BarrierRun:
     joints: tuple
     widths: tuple[float, ...]
     fenced: bool = False
+    armco: bool = False
+    fence_only: bool = False
 
 
 def _fenced_ground_target(obj):
@@ -134,27 +150,42 @@ def _fenced_curve_joints(obj, stock, depsgraph):
 
 def read_barrier_runs(bpy, game):
     scene = bpy.context.scene
-    guides = sorted((obj for obj in scene.objects if STOCK_MODEL in obj and not obj.hide_render),
+    guides = sorted((obj for obj in scene.objects
+                     if (STOCK_MODEL in obj or obj.get(ARMCO_GUIDE) or obj.get(FENCE_GUIDE)) and not obj.hide_render),
                     key=lambda obj: obj.name)
     if not guides:
         return []
-    collection = scene.collection.children.get("barriers")
-    if collection is None or any(obj.name not in collection.all_objects for obj in guides):
-        raise ValueError("Put stock barrier guides in the scene's barriers collection.")
+    barriers = scene.collection.children.get("barriers")
+    fences = next((item for item in scene.collection.children_recursive if item.name == "fences"), None)
+    for obj in guides:
+        if obj.get(FENCE_GUIDE):
+            in_barriers = barriers is not None and obj.name in barriers.all_objects
+            in_fences = fences is not None and obj.name in fences.all_objects
+            if not (in_barriers or in_fences):
+                raise ValueError(f"Put chain-link fence guide {obj.name!r} in the scene's fences or barriers collection.")
+        elif barriers is None or obj.name not in barriers.all_objects:
+            raise ValueError("Put stock barrier guides in the scene's barriers collection.")
     if game is None:
         raise ValueError("Supply the PMR installation with --game to resolve the stock barrier models.")
     models = {stock.path.casefold(): stock for stock in STOCK_BARRIERS}
     depsgraph = bpy.context.evaluated_depsgraph_get()
     runs = []
     for obj in guides:
-        stock = models.get(str(obj[STOCK_MODEL]).replace("\\", "/").casefold())
-        if stock is None:
-            raise ValueError(f"{obj.name!r} has an unknown stock PMR barrier reference: {obj[STOCK_MODEL]!r}.")
-        if not (game / stock.path[1:]).is_file():
-            raise FileNotFoundError(f"Missing stock barrier {stock.path} under {game}.")
+        armco = bool(obj.get(ARMCO_GUIDE))
+        fence_only = bool(obj.get(FENCE_GUIDE))
+        if armco:
+            stock = ARMCO_BARRIER
+        elif fence_only:
+            stock = CHAIN_LINK_FENCE
+        else:
+            stock = models.get(str(obj[STOCK_MODEL]).replace("\\", "/").casefold())
+            if stock is None:
+                raise ValueError(f"{obj.name!r} has an unknown stock PMR barrier reference: {obj[STOCK_MODEL]!r}.")
+            if not (game / stock.path[1:]).is_file():
+                raise FileNotFoundError(f"Missing stock barrier {stock.path} under {game}.")
         if obj.type != "CURVE" or len(obj.data.splines) != 1 or obj.data.splines[0].use_cyclic_u:
             raise ValueError(f"{obj.name!r} needs a single open barrier curve.")
-        fenced = bool(obj.get(FENCED_GUIDE))
+        fenced = bool(obj.get(FENCED_GUIDE)) and not armco and not fence_only
         if fenced:
             joints, widths = _fenced_curve_joints(obj, stock, depsgraph)
             runs.append(BarrierRun(obj.name, stock, joints, widths, fenced=True))
@@ -209,13 +240,16 @@ def read_barrier_runs(bpy, game):
             if min(widths) <= 0 or any(hypot(b[0] - a[0], b[1] - a[1]) < 0.001
                                       for a, b in zip(joints, joints[1:])):
                 raise ValueError(f"{obj.name!r} has a zero-width section or coincident joints.")
-            runs.append(BarrierRun(obj.name, stock, joints, widths))
+            runs.append(BarrierRun(obj.name, stock, joints, widths, armco=armco, fence_only=fence_only))
         finally:
             evaluated.to_mesh_clear()
     return runs
 
 
 def add_barrier_references(root, runs):
+    stock_runs = [run for run in runs if not run.armco and not run.fence_only]
+    if not stock_runs:
+        return
     files = root.find("Files")
     scene = root.find("Scene")
     if files is None or scene is None or len(scene) != 1 or scene[0].tag != "TransformGroup":
@@ -235,7 +269,7 @@ def add_barrier_references(root, runs):
         return f"{x:.9g} {y:.9g} {z:.9g}"
 
     group = node(scene[0], "TransformGroup", "stock_barriers")
-    for run in runs:
+    for run in stock_runs:
         stock = run.stock
         key = stock.path.casefold()
         if key not in file_ids:
@@ -264,11 +298,14 @@ def add_barrier_references(root, runs):
 
 
 def validate_barrier_references(root, runs):
+    stock_runs = [run for run in runs if not run.armco and not run.fence_only]
+    if not stock_runs:
+        return
     files = {item.get("fileId"): item.get("filename", "").casefold() for item in root.findall("Files/File")}
     group = root.find("Scene/TransformGroup/TransformGroup[@name='stock_barriers']")
-    if group is None or len(group) != len(runs):
+    if group is None or len(group) != len(stock_runs):
         raise ValueError("The converted track I3D lost its stock barrier runs.")
-    for row, run in zip(group, runs, strict=True):
+    for row, run in zip(group, stock_runs, strict=True):
         refs = row.findall(".//ReferenceNode")
         if len(refs) != len(run.joints) - 1 or any(
             files.get(ref.get("referenceId")) != run.stock.path.casefold() for ref in refs
@@ -311,13 +348,15 @@ def collision_meshes(run):
 
 
 def barrier_collision_scene(name, runs):
+    collision_runs = [run for run in runs if run.stock.collision_material]
     return static_collision_scene(name, (
         (f"{run.name}_{index:02d}_csm", run.stock.collision_material, run.stock.preview_color, vertices, faces)
-        for run in runs for index, (vertices, faces) in enumerate(collision_meshes(run), 1)
+        for run in collision_runs for index, (vertices, faces) in enumerate(collision_meshes(run), 1)
     ))
 
 
 def validate_barrier_collision(root, runs):
+    collision_runs = [run for run in runs if run.stock.collision_material]
     expected = {f"{run.name}_{index:02d}_csm": run.stock.collision_material
-                for run in runs for index, _ in enumerate(range(0, len(run.joints) - 1, SECTIONS_PER_SHAPE), 1)}
+                for run in collision_runs for index, _ in enumerate(range(0, len(run.joints) - 1, SECTIONS_PER_SHAPE), 1)}
     validate_static_collision(root, expected)

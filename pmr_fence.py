@@ -140,8 +140,8 @@ def build_fence_panel(bpy, game):
 
 
 def build_fence_runs(bpy, game, runs):
-    """Create exportable fence panels on top of fenced stock-barrier runs."""
-    fenced_runs = [run for run in runs if run.fenced]
+    """Create exportable fence panels on fenced barrier runs and standalone chain-link fence runs."""
+    fenced_runs = [run for run in runs if run.fenced or run.fence_only]
     if not fenced_runs:
         return []
 
@@ -182,7 +182,7 @@ def build_fence_runs(bpy, game, runs):
                 raise ValueError(f"{run.name!r} has a vertical or coincident fence section.")
             section_length = (dx * dx + dy * dy + dz * dz) ** 0.5
             normal_x, normal_y = -dy / horizontal_length, dx / horizontal_length
-            base_height = run.stock.maximum[1] - run.stock.minimum[1]
+            base_height = 0.0 if run.fence_only else run.stock.maximum[1] - run.stock.minimum[1]
             offset = len(vertices)
             for x, y, z in source_vertices:
                 along = x / FENCE_PANEL_WIDTH
