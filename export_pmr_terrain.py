@@ -24,6 +24,7 @@ BARRIER_COLLISION_SUFFIX = "_barriers_csm"
 MARSHAL_COLLISION_SUFFIX = "_marshal_posts_csm"
 BUILDING_COLLISION_SUFFIX = "_buildings_csm"
 SANDTRAP_COLLISION_SUFFIX = "_sandtraps_csm"
+KERB_COLLISION_SUFFIX = "_kerbs_csm"
 
 
 def find_scene_collection(scene, name):
@@ -153,7 +154,7 @@ def publish(master, target, bundle, updated_master, replace):
         relative_asset = (target / f"{target.name}.i3d").relative_to(master.parent).as_posix()
         add_reference(root, relative_asset, target.name)
         for suffix in (BARRIER_COLLISION_SUFFIX, MARSHAL_COLLISION_SUFFIX, BUILDING_COLLISION_SUFFIX,
-                       SANDTRAP_COLLISION_SUFFIX):
+                       SANDTRAP_COLLISION_SUFFIX, KERB_COLLISION_SUFFIX):
             collision = (target / f"{target.name}{suffix}.i3d").relative_to(master.parent)
             update_collision_reference(root, collision, bundle)
         ensure_directional_light(root.find("Scene"), root.find(MANAGED_LAYOUT))
@@ -296,7 +297,7 @@ def bake_track_meshes(bpy, objects, asset):
     from mathutils.bvhtree import BVHTree
 
     from pmr_track_materials import (
-        GRID_MARKINGS_NAME, I3D_DECAL_LAYER_PROPERTY, PAINT_UV_PROPERTY, TEXTURE_SLOTS,
+        GRID_MARKINGS_NAME, I3D_DECAL_LAYER_PROPERTY, PAINT_NAME, PAINT_UV_PROPERTY, TEXTURE_SLOTS,
         asset_surface, is_overlay_surface,
     )
 
@@ -351,24 +352,31 @@ def bake_track_meshes(bpy, objects, asset):
             raise ValueError(f"{source.name!r} has no mesh faces after its modifiers.")
         used_materials = [mesh.materials[index] if index < len(mesh.materials) else None
                           for index in {face.material_index for face in mesh.polygons}]
-        grid_materials = [
-            material is not None and asset_surface(
+        material_surfaces = [
+            asset_surface(
                 material.get("customShader"), material.get("customShaderVariation"),
                 [material.get(f"customTexture_{slot}") for slot in TEXTURE_SLOTS],
-            ) == GRID_MARKINGS_NAME
+            ) if material else None
             for material in used_materials
         ]
+        grid_materials = [surface == GRID_MARKINGS_NAME for surface in material_surfaces]
+        paint_materials = [surface == PAINT_NAME for surface in material_surfaces]
+        if any(paint_materials) and not all(paint_materials):
+            raise ValueError(f"{source.name!r} mixes white edge line and non-paint materials; split it before export.")
         if any(grid_materials):
             if not all(grid_materials):
                 raise ValueError(f"{source.name!r} mixes grid-marking and non-marking materials; split it before export.")
+        project_marking = all(grid_materials) or all(paint_materials)
+        if project_marking:
             if marking_surface is None:
                 marking_surface, marking_ray_height = build_marking_surface()
             bm = bmesh.new()
             try:
                 bm.from_mesh(mesh)
-                bmesh.ops.subdivide_edges(
-                    bm, edges=list(bm.edges), cuts=16, use_grid_fill=True,
-                )
+                # Grid panels have broad faces; paint ribbons are already dense along
+                # their length, so one cut keeps their projected mesh practical.
+                bmesh.ops.subdivide_edges(bm, edges=list(bm.edges),
+                                          cuts=16 if all(grid_materials) else 1, use_grid_fill=True)
                 bm.to_mesh(mesh)
             finally:
                 bm.free()
@@ -379,8 +387,19 @@ def bake_track_meshes(bpy, objects, asset):
                     Vector((world.x, world.y, marking_ray_height)), marking_down
                 )
                 if hit is None:
-                    raise ValueError(f"{source.name!r} extends beyond the evaluated track and pit surfaces.")
-                vertex.co = inverse @ Vector((world.x, world.y, hit.z + 0.01))
+                    if all(grid_materials):
+                        raise ValueError(f"{source.name!r} extends beyond the evaluated track and pit surfaces.")
+                    nearest, _normal, _index, distance = marking_surface.find_nearest(world)
+                    if nearest is None or distance > 0.1:
+                        raise ValueError(
+                            f"{source.name!r} extends more than 10 cm beyond the evaluated track and pit surfaces."
+                        )
+                    # White edge ribbons can overhang the road mesh edge slightly.
+                    # Clamp only that narrow fringe to the nearest surface point.
+                    projected = nearest
+                else:
+                    projected = Vector((world.x, world.y, hit.z))
+                vertex.co = inverse @ Vector((projected.x, projected.y, projected.z + 0.01))
             mesh.update()
             ensure_i3d_vertex_color(mesh)
         bake_strip_uvs(mesh)
@@ -616,6 +635,11 @@ def export_blender(bpy, args, objects, images, kerb_signatures=None, barrier_run
         add_building_references, building_collision_scene, validate_building_collision, validate_building_references,
         write_named_source,
     )
+    kerb_surfaces = ()
+    if args.track and kerb_signatures is not None:
+        from pmr_kerb_collision import read_kerb_surfaces
+
+        kerb_surfaces = read_kerb_surfaces(bpy, objects, kerb_signatures)
 
     addon_dir = args.exporter or Path(bpy.utils.user_resource("SCRIPTS")) / "addons/io_export_i3d"
     if not (addon_dir / "__init__.py").is_file():
@@ -757,6 +781,13 @@ def export_blender(bpy, args, objects, images, kerb_signatures=None, barrier_run
         write_xml(sandtrap_collision_scene(collision.stem, sandtraps), collision)
         validate_sandtrap_collision(convert_asset(collision, converter, args.game), sandtraps)
         print(f"Exported {len(sandtraps)} gravel sand-trap collision surface(s).", flush=True)
+    if kerb_surfaces:
+        from pmr_kerb_collision import kerb_collision_scene, validate_kerb_collision
+
+        collision = args.output.with_name(f"{args.output.stem}{KERB_COLLISION_SUFFIX}.i3d")
+        write_xml(kerb_collision_scene(collision.stem, kerb_surfaces), collision)
+        validate_kerb_collision(convert_asset(collision, converter, args.game), kerb_surfaces)
+        print(f"Exported {len(kerb_surfaces)} concrete kerb collision mesh(es).", flush=True)
 
 
 def convert_asset(path, converter, game, *, source=None):
